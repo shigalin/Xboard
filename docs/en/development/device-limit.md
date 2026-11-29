@@ -224,11 +224,13 @@ Downlink, TCP keepalives and data sent to a dead connection are not client data.
 Independent node sequences protect each user's live set from late periodic reports.
 
 The response lists all of the node's users under review and the panel's time (`now_ms`).
-A user is `due` while a check takes place, from half a second before its instant to 4.5
-seconds after it, and for five seconds after the nodes were asked about the user. At its
-timer a node answers about the due users, each once per check; when it is woken, about
-the due ones, at most every two seconds, and those it just admitted; at its regular poll,
-about all. Instants less than a second apart are answered together, and a node follows
+`check` is the number of the check that takes place, from half a second before its instant
+to 4.5 seconds after it, and `asked` means that the panel asked the nodes about the user
+in the last five seconds. At its timer a node answers about the users with a check, once
+per check; when it is woken, also about those asked for, at most every two seconds, and
+those it just admitted; at its regular poll, about all. If the request for the list fails,
+the node makes up for it a second later, then after 2, 4, 8, 16 and at most 32 seconds.
+Instants less than a second apart are answered together, and a node follows
 wakes at most every 0.2 seconds. It reads the connections of these users at once and
 sends the answers in requests of at most 128 users without waiting for them before the
 next check, up to 32 samples at a time. Each carries the time of the sample by the
@@ -242,9 +244,10 @@ check is at 65 seconds. An answer about a check that ended more than 45 seconds 
 late, and the panel keeps a check until the one after it can no longer be answered.
 Evidence is only ever added to a check, so the result does not depend on the order in
 which answers arrive, and an additional answer takes nothing away. Everything starts over
-when the conditions change under which it counts: the panel sees another device limit, a
-second address joins the newcomer's, or there is a new newcomer. Only samples and client
-data from after that count. If a device report with a
+when the panel sees another device limit or a second address joins the newcomer's: the
+checks, the latest activity of each IP and the uplink of legacy nodes are forgotten, and
+only samples, client data and observations from after that count. A new newcomer starts
+the checks over. If a device report with a
 later sequence overtook an answer, the report's IPs stand, but the answer still counts as
 evidence about those of them that it names.
 `next_ms` counts from the response, however long the answers take. The `checks` in the
@@ -267,7 +270,9 @@ minutes.
 
 From the check at 95 seconds on, the panel bans if the clients of too many devices are
 connected in one check. A node's samples in it are alternatives: one of each node together
-must show them, because a device can leave one IP and take another in between. By 90
+must show them, because a device can leave one IP and take another in between. At most 16
+different samples of a node and 64 combinations, the largest, are looked at, which bounds
+the cost; beyond that sharing can be missed. By 90
 seconds an earlier network has closed (Android keeps it for 30 seconds by default) and a
 client that is gone has been noticed. A new newcomer restarts the time.
 

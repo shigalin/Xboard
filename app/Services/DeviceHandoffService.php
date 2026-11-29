@@ -42,6 +42,10 @@ class DeviceHandoffService
     // check this recently.
     private const IDLE_MS = 60000;
     private const ANSWER_FRESH_MS = 45000;
+    // How many different samples of a node in one check, and combinations of
+    // samples of several nodes, are looked at. With more, sharing can be missed.
+    private const SAMPLES_MAX = 16;
+    private const UNIONS_MAX = 64;
     // How recently a handoff node's IP must have been active to count together
     // with a legacy node's uplink.
     private const ACTIVE_MS = 120000;
@@ -101,6 +105,7 @@ class DeviceHandoffService
             $state = $this->load($userId);
             $now = self::now();
             $count = self::count($sources);
+            $state = $state ? self::underLimit($state, $limit, $now) : null;
             $missing = $state ? $this->missingLegacy($state, $reported, $now) : [];
             $extra = $this->candidate($state, $sources, $now);
             if ($extra && $missing === [] && !in_array($ip, self::slot($extra), true)
@@ -156,7 +161,10 @@ class DeviceHandoffService
                 $state = array_replace(
                     $this->newState($state['sources'] ?? $sources, $node->id, $now),
                     ['origin' => $reported],
-                    array_intersect_key($previous, ['conflict_at' => 1, 'origin' => 1, 'uplink' => 1, 'active' => 1, 'disconnects' => 1])
+                    array_intersect_key($previous, [
+                        'conflict_at' => 1, 'origin' => 1, 'uplink' => 1, 'active' => 1, 'disconnects' => 1, 'since' => 1,
+                    ]),
+                    ['limit' => $limit]
                 );
                 $state['candidate'] = [
                     'node' => $node->id, 'ip' => $ip, 'also' => null,
@@ -224,7 +232,8 @@ class DeviceHandoffService
                 if ($state && isset($state['sources'][$nodeId])) {
                     $checks[] = [
                         'id' => $state['id'], 'user_id' => $id,
-                        'due' => self::due($state, $now), 'next_ms' => self::nextCheck($state, $now),
+                        'check' => self::currentCheck($state, $now), 'next_ms' => self::nextCheck($state, $now),
+                        'asked' => $now - $state['woken_at'] <= self::EVIDENCE_MS,
                     ];
                 }
             }
@@ -232,17 +241,20 @@ class DeviceHandoffService
         return $checks;
     }
 
-    /** Whether a check of this user is taking place, or nodes were just asked about the user. */
-    private static function due(array $state, int $now): bool
+    /**
+     * The check of this user that is taking place, so that a sample taken now
+     * belongs to it, or null. The early ones have negative numbers.
+     */
+    private static function currentCheck(array $state, int $now): ?int
     {
         $begin = $now - $state['started_at'] + self::TIMER_SLACK_MS;
-        $first = self::SETTLE_MS + self::WINDOW_MS;
-        foreach (self::EARLY_CHECKS_MS as $at) {
+        foreach (self::EARLY_CHECKS_MS as $index => $at) {
             if ($begin >= $at && $begin <= $at + self::EVIDENCE_MS) {
-                return true;
+                return $index - count(self::EARLY_CHECKS_MS);
             }
         }
-        return $now - $state['woken_at'] <= self::EVIDENCE_MS || $begin >= $first && ($begin - $first) % self::WINDOW_MS <= self::EVIDENCE_MS;
+        $begin -= self::SETTLE_MS + self::WINDOW_MS;
+        return $begin >= 0 && $begin % self::WINDOW_MS <= self::EVIDENCE_MS ? intdiv($begin, self::WINDOW_MS) : null;
     }
 
     /** Milliseconds until the instant at which every node checks this user next. */
@@ -334,24 +346,21 @@ class DeviceHandoffService
                 $uplink[$ip] = max($uplink[$ip] ?? 0, $seen - (int) $entry['idle_ms']);
             }
             $state['answered'][$node->id] = max($state['answered'][$node->id] ?? 0, $seen);
-            if (($state['limit'] ?? $limit) !== $limit) {
-                // What was seen under another limit does not show that this one is exceeded.
-                $state = self::withoutEvidence($state, $now);
-            }
-            $state['limit'] = $limit;
+            $state = self::underLimit($state, $limit, $now);
             $state = self::record($state, $node->id, $seen, min($now, $seen + $error), $live, $uplink, $now);
             // A connected client is in use, whether or not it sends anything.
             foreach (array_fill_keys($live, $seen) + $uplink as $ip => $at) {
                 $state['active'][$ip] = max($state['active'][$ip] ?? 0, $at);
             }
-            $state['active'] = array_filter($state['active'], static fn ($at) => $at >= $now - self::ACTIVE_MS);
+            $recent = static fn ($at) => $at >= $now - self::ACTIVE_MS && $at > ($state['since'] ?? 0);
+            $state['active'] = array_filter($state['active'], $recent);
             // Not left over from the change: used, or still connected, long after it.
             $elapsed = $seen - $state['started_at'] + self::TIMER_SLACK_MS;
             foreach (($elapsed >= self::CONNECTED_MS ? array_fill_keys($live, $seen) : [])
                 + array_filter($uplink, static fn ($at) => $at > $state['started_at'] + self::SETTLE_MS) as $ip => $at) {
                 $state['settled'][$ip] = max($state['settled'][$ip] ?? 0, $at);
             }
-            $state['settled'] = array_filter($state['settled'] ?? [], static fn ($at) => $at >= $now - self::ACTIVE_MS);
+            $state['settled'] = array_filter($state['settled'] ?? [], $recent);
 
             $sources = $bans->getAdmissionSources($userId);
             $confirmed = self::confirmed($state, $sources, $limit);
@@ -365,9 +374,9 @@ class DeviceHandoffService
             // Only observations from after that time count.
             $residual = $state['conflict_at'] + self::RESIDUAL_MS;
             if ($now >= $residual) {
-                $recent = $bans->getAdmissionSources($userId, $residual);
-                if (self::count($recent) > $limit && !$this->allCapable(array_keys($recent))) {
-                    $bans->banConfirmedDevices($userId, $state['notify'], $limit, array_merge(...array_values($recent)));
+                $left = $bans->getAdmissionSources($userId, max($residual, $state['since'] ?? 0));
+                if (self::count($left) > $limit && !$this->allCapable(array_keys($left))) {
+                    $bans->banConfirmedDevices($userId, $state['notify'], $limit, array_merge(...array_values($left)));
                     $this->forget($userId, $state);
                     return;
                 }
@@ -506,6 +515,7 @@ class DeviceHandoffService
         if (self::count($sources) <= $limit) {
             return;
         }
+        $state = self::underLimit($state, $limit, $now);
         // Traffic accumulates between reports, so the first one can predate the
         // IP change. It only marks the start of the interval the next one covers.
         $previous = $state['uplink'][$node->id] ?? 0;
@@ -610,7 +620,8 @@ class DeviceHandoffService
             return $state;
         }
         sort($live);
-        if ($live !== [] && !in_array($live, $state['checks'][$check]['live'][$nodeId] ?? [], true)) {
+        $samples = $state['checks'][$check]['live'][$nodeId] ?? [];
+        if ($live !== [] && count($samples) < self::SAMPLES_MAX && !in_array($live, $samples, true)) {
             $state['checks'][$check]['live'][$nodeId][] = $live;
         }
         foreach ($uplink as $ip => $sent) {
@@ -625,10 +636,22 @@ class DeviceHandoffService
         return $state;
     }
 
-    /** Start over when the conditions change under which the evidence counts. */
+    /**
+     * Start over when the conditions change under which the evidence counts.
+     * Nothing from before may be used again, in whatever form it is kept.
+     */
     private static function withoutEvidence(array $state, int $now): array
     {
-        return array_replace($state, ['checks' => [], 'since' => $now]);
+        return array_replace($state, ['checks' => [], 'active' => [], 'settled' => [], 'uplink' => [], 'since' => $now]);
+    }
+
+    /** What was seen under another limit does not show that this one is exceeded. */
+    private static function underLimit(array $state, int $limit, int $now): array
+    {
+        if (($state['limit'] ?? $limit) !== $limit) {
+            $state = self::withoutEvidence($state, $now);
+        }
+        return array_replace($state, ['limit' => $limit]);
     }
 
     /**
@@ -677,23 +700,32 @@ class DeviceHandoffService
             return $union;
         };
         $unions = [$union($ips, [])];
+        if (DeviceStateService::countDevices($unions[0]) > $limit) {
+            return $unions[0];
+        }
         foreach ($live as $nodeId => $samples) {
             $next = [];
             foreach ($unions as $known) {
                 foreach ($samples as $sample) {
-                    $next[] = $union($known, array_intersect($sample, $sources[$nodeId] ?? []));
+                    $one = $union($known, array_intersect($sample, $sources[$nodeId] ?? []));
+                    if (DeviceStateService::countDevices($one) > $limit) {
+                        return $one;
+                    }
+                    $next[implode(' ', $one)] = $one;
                 }
             }
-            $unions = array_values(array_unique($next, SORT_REGULAR));
-            // One that another contains adds nothing.
-            $unions = array_filter($unions, static fn (array $one) => array_filter(
-                $unions,
-                static fn (array $other) => $other !== $one && array_diff($one, $other) === []
-            ) === []);
-        }
-        foreach ($unions as $known) {
-            if (DeviceStateService::countDevices($known) > $limit) {
-                return $known;
+            usort($next, static fn (array $one, array $other) => count($other) <=> count($one));
+            $unions = [];
+            foreach ($next as $one) {
+                // One that another contains adds nothing.
+                foreach ($unions as $larger) {
+                    if (array_diff($one, $larger) === []) {
+                        continue 2;
+                    }
+                }
+                if (array_push($unions, $one) === self::UNIONS_MAX) {
+                    break;
+                }
             }
         }
         return [];
@@ -714,7 +746,8 @@ class DeviceHandoffService
             }
         }
         $used = array_map(static fn ($ip) => $state['active'][$ip] ?? 0, $slot);
-        return max($candidate['allow_at'], ...$used) <= $now - self::IDLE_MS;
+        // Activity from before a change of conditions was forgotten.
+        return max($candidate['allow_at'], $state['since'] ?? 0, ...$used) <= $now - self::IDLE_MS;
     }
 
     /** One of the candidate's addresses in use means its device is, which holds both. */
