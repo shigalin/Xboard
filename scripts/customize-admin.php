@@ -134,7 +134,10 @@ try {
         // Today's raw node traffic from the daily stats, next to the cycle total.
         . '{accessorKey:"today_traffic",header:({column:e})=>Q.jsx(eQt,{column:e,title:t("columns.todayTraffic.title"),tooltip:t("columns.todayTraffic.tooltip")}),'
         . 'cell:({row:e})=>Q.jsx("span",{className:"whitespace-nowrap text-xs tabular-nums text-muted-foreground",children:RS(e.original.today_traffic||0)}),'
-        . 'size:100,enableSorting:!0,enableHiding:!0},{id:"actions"');
+        . 'size:100,enableSorting:!0,enableHiding:!0},'
+        // The node build's version, from its latest status report.
+        . '{id:"node_version",accessorFn:e=>e.metrics?.version||"",header:({column:e})=>Q.jsx(eQt,{column:e,title:t("columns.nodeVersion.title"),tooltip:t("columns.nodeVersion.tooltip")}),'
+        . 'cell:XboardNodeVersionCell,size:130,enableSorting:!0,enableHiding:!0},{id:"actions"');
 
     // The node list describes legacy group values rather than reproduce them
     // ("01" is listed as group "1"). Send group_ids only when the selection
@@ -181,6 +184,7 @@ try {
         . "  resources.user.copyExpiry = additions.copyExpiry;\n"
         . "  resources.server.onlineUsers = additions.onlineUsers;\n"
         . "  resources.server.columns.todayTraffic = additions.todayTraffic;\n"
+        . "  resources.server.columns.nodeVersion = additions.nodeVersion;\n"
         . "  resources.server.dynamic_form.hysteria.obfs.type.gecko = additions.nodeForm.gecko;\n"
         . "  resources.server.dynamic_form.snell = additions.nodeForm.snell;\n}\n";
     $components = file_get_contents($root . '/resources/js/admin/usage-components.js');

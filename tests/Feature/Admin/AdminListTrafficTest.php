@@ -9,11 +9,14 @@ use App\Models\User;
 use App\Models\UserServerTraffic;
 use App\Services\Plugin\HookManager;
 use App\Utils\Helper;
+use App\WebSocket\NodeEventHandlers;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\Redis;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
+use Workerman\Connection\TcpConnection;
+use Workerman\Events\Select;
 
 class AdminListTrafficTest extends TestCase
 {
@@ -93,6 +96,48 @@ class AdminListTrafficTest extends TestCase
             ->keyBy('id');
         $this->assertSame(330, $nodes[$node->id]['today_traffic']);
         $this->assertSame(0, $nodes[$idle->id]['today_traffic']);
+    }
+
+    public function test_node_list_shows_the_version_each_node_last_reported(): void
+    {
+        admin_setting(['server_token' => 'server-token']);
+        $node = $this->createServer('upgraded');
+        $child = $this->createServer('child');
+        Server::withoutEvents(fn () => $child->update(['parent_id' => $node->id]));
+        $silent = $this->createServer('silent');
+        $report = fn (array $metrics) => $this->postJson('/api/v2/server/report', [
+            'token' => 'server-token', 'node_id' => $node->id, 'metrics' => ['uptime' => 1] + $metrics,
+        ])->assertOk();
+        Sanctum::actingAs($this->createUser(true));
+        $metrics = fn (Server $server) => collect($this->getJson($this->endpoint('server/manage/getNodes'))
+            ->assertOk()->json('data'))->keyBy('id')[$server->id]['metrics'];
+
+        $this->assertNull($metrics($silent));
+        $report(['version' => 'v1.16']);
+        $this->assertSame('v1.16', $metrics($node)['version']);
+        $this->assertSame('v1.16', $metrics($child)['version']);
+        $this->assertNull($metrics($silent));
+
+        // WebSocket status reaches the same list, without the request
+        // middleware that trims strings and turns empty ones into null.
+        $connection = new TcpConnection(new Select(), fopen('php://memory', 'r+'));
+        $push = fn (array $metrics) => NodeEventHandlers::handleNodeStatus($connection, $node->id, ['uptime' => 2] + $metrics);
+        $push(['version' => " v1.17\n"]);
+        $this->assertSame('v1.17', $metrics($node)['version']);
+
+        // A longer value is cut at a character boundary.
+        $report(['version' => str_repeat('版', 70)]);
+        $this->assertSame(str_repeat('版', 64), $metrics($node)['version']);
+
+        // An older build, or a value that is not text, never keeps the previous version.
+        foreach ([[], ['version' => null], ['version' => ''], ['version' => '  '], ['version' => 116],
+            ['version' => true], ['version' => ['v1.16']], ['version' => ['a' => 'v1.16']]] as $malformed) {
+            foreach ([$report, $push] as $send) {
+                $send(['version' => 'v1.16']);
+                $send($malformed);
+                $this->assertNull($metrics($node)['version'], json_encode($malformed));
+            }
+        }
     }
 
     public function test_user_list_counts_nodes_with_recorded_cycle_traffic(): void

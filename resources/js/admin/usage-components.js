@@ -256,6 +256,28 @@ function XboardSameGroupSelection(current, initial, options) {
   return JSON.stringify(visible(current)) === JSON.stringify(visible(initial));
 }
 
+// Three cases: the node reported its version, it reports status but no version
+// (an older build), or the panel has no recent status from it.
+function XboardNodeVersionCell({ row }) {
+  const { t } = jy('server');
+  const { metrics, load_status: load } = row.original;
+  const reports = Boolean(metrics || load);
+  const version = metrics?.version;
+  if (!version) {
+    return H.createElement('span', {
+      className: 'whitespace-nowrap text-xs text-muted-foreground',
+      title: t(reports ? 'columns.nodeVersion.unreportedHint' : 'columns.nodeVersion.unknownHint'),
+    }, reports ? t('columns.nodeVersion.unreported') : '—');
+  }
+  // Builds without a release tag use the full commit hash as their version.
+  const label = /^[0-9a-f]{40}$/.test(version) ? version.slice(0, 7) : version;
+  return H.createElement('span', {
+    className: 'inline-block truncate align-middle font-mono text-xs',
+    style: { maxWidth: '180px' },
+    title: version,
+  }, label);
+}
+
 function XboardNodeOnlineUsersCell({ row }) {
   return H.createElement(XboardNodeOnlineUsers, { node: row.original });
 }

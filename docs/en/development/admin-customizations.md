@@ -281,6 +281,30 @@ incremental sync (`NodeSyncService::notifyUserChanged`) and the
 traffic-exceeded check (`CheckTrafficExceeded`) skip users whose `group_id` is
 `0`, so their changes reach the node only at the next full sync.
 
+## Node version
+
+The node list shows the version of the node program each node runs.
+xboard-node sends it as `version` in its status metrics, over both the REST
+report and the WebSocket `node.status` message, and `server/manage/getNodes`
+returns it as `metrics.version`. It is the version embedded at build time (what
+`xboard-node -v` prints): a release tag, `git describe` output, a commit hash or
+`dev`. A full commit hash is displayed as its first seven characters; hovering
+shows the full value. It does not describe the sing-box or Xray version.
+
+The panel keeps text only, trimmed and cut to 64 characters; anything else is
+stored as null. The value lives in the existing metrics cache, so there is no
+schema change, every report replaces it, and it expires with the other metrics
+(300 seconds or three push intervals, whichever is longer). A node rolled back
+to an older build therefore does not keep its newer version. Child nodes show
+their immediate parent's value when both have the same type, as for the other
+metrics.
+
+The column shows "Not reported" when the panel has the node's status without a
+version, which is the case for builds from before this field, and a dash when
+it has no recent status. Restart the WebSocket worker when upgrading the panel:
+a worker on the old code drops the field and nodes connected to it show "Not
+reported".
+
 ## Traffic ranking
 
 The dashboard traffic ranking (`stat/getTrafficRank`) leaves out

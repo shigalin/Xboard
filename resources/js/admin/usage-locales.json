@@ -117,6 +117,13 @@
     "todayTraffic": {
       "title": "今日流量",
       "tooltip": "节点今日实际上传与下载合计（不含倍率）"
+    },
+    "nodeVersion": {
+      "title": "节点版本",
+      "tooltip": "节点最近一次状态上报的程序版本",
+      "unreported": "未上报",
+      "unreportedHint": "节点的状态上报里没有版本，通常是程序较旧",
+      "unknownHint": "面板最近没有收到该节点的状态"
     }
   },
   "en-US": {
@@ -237,6 +244,13 @@
     "todayTraffic": {
       "title": "Today's Traffic",
       "tooltip": "Raw upload + download on this node today (excluding rate)"
+    },
+    "nodeVersion": {
+      "title": "Node Version",
+      "tooltip": "Program version from the node's latest status report",
+      "unreported": "Not reported",
+      "unreportedHint": "This node's status report has no version, usually because its build is older",
+      "unknownHint": "The panel has no recent status from this node"
     }
   },
   "ru-RU": {
@@ -357,6 +371,13 @@
     "todayTraffic": {
       "title": "Трафик сегодня",
       "tooltip": "Фактическая загрузка и выгрузка узла за сегодня (без коэффициента)"
+    },
+    "nodeVersion": {
+      "title": "Версия узла",
+      "tooltip": "Версия программы из последнего отчёта узла о состоянии",
+      "unreported": "Не сообщается",
+      "unreportedHint": "Отчёт узла о состоянии не содержит версию, обычно из-за старой сборки",
+      "unknownHint": "Панель давно не получала состояние этого узла"
     }
   }
 }

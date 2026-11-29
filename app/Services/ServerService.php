@@ -260,6 +260,8 @@ class ServerService
             'limits' => $metrics['limits'] ?? [],
             'updated_at' => now()->timestamp,
             'kernel_status' => (bool) ($metrics['kernel_status'] ?? false),
+            // Null when the node's build predates version reporting.
+            'version' => self::reportedVersion($metrics['version'] ?? null),
         ];
 
         Cache::put(
@@ -267,6 +269,15 @@ class ServerService
             $metricsData,
             $cacheTime
         );
+    }
+
+    private static function reportedVersion(mixed $version): ?string
+    {
+        if (!is_string($version)) {
+            return null;
+        }
+        $version = mb_substr(trim($version), 0, 64);
+        return $version === '' ? null : $version;
     }
 
     public static function buildNodeConfig(Server $node): array
