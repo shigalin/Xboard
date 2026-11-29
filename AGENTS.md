@@ -4,6 +4,10 @@ Admin UI customizations, their endpoints and local test commands are documented 
 `docs/en/development/admin-customizations.md`. Read it when reviewing or changing
 `resources/js/admin/`, `scripts/customize-admin.php` or the admin endpoints it describes.
 
+The device limit, network handoff and bans span this panel and the node program (`xboard-node`,
+usually a sibling directory with its own `AGENTS.md`). Read `docs/en/development/device-limit.md`
+from "Cross-node IP changes" on, and the decisions below, when reviewing or changing them.
+
 ## Before handoff
 
 Apply the checks below to the behavior affected by the change. During a review, identify gaps
@@ -34,11 +38,18 @@ coverage for gaps that matter. Report any material behavior you could not verify
    plural forms, so write count text that reads correctly for any number.
 6. **Explicit definitions.** State the unit and meaning in code comments and docs: raw vs. rated
    traffic, bytes vs. characters, what "today", "used" or "admin-only" mean. When the code does not
-   settle a definition, ask the user.
+   settle a definition, ask the user, before choosing how to measure it. If the code measures a
+   stand-in (uplink for "in use", an open connection for "a device"), say so and where they differ,
+   and look for direct evidence before tuning thresholds on the stand-in.
 7. **Review the affected behavior.** On the first review and after a fix, state the outcome that
    must hold. Follow it through the relevant inputs, representations and consumers, including
    unchanged code. Verify it where the user or caller observes it. Apply the same check to any
    new mechanism introduced by the fix.
+   A reported example is one instance. Before calling it fixed, search for every reader of the same
+   field or evidence, and vary each dimension of the example: node versions and kinds, which device
+   acts, address family, limit, timing, list size. Rule out a path or input you found in the code
+   with a check or a reference. State a behavior of the node or kernel only after following the path
+   production takes to it.
 8. **Consumers.** Follow every changed field and query to what consumes it, and exercise that path:
    the admin bundle code that reads a response field (filters, forms), plugin hooks that can rewrite a
    query (`admin.user.fetch.query` may replace the select or alias the table), and other callers of a
@@ -55,3 +66,75 @@ coverage for gaps that matter. Report any material behavior you could not verify
     present or unverified. For a newly reported issue, compare with the previously reviewed version
     before attributing it to the fix. Uncommitted revisions can share the same HEAD, so use the
     earlier diff or a check run on both versions. If the origin cannot be established, say so.
+   Group findings by root cause before recommending which to fix, and support "unlikely" with the
+   measured cost or a reachable configuration. If a finding overturns something you told the user
+   or wrote in the docs, name that statement and correct it.
+11. **Time and order between processes.** Date evidence by when it was observed, on one clock, rather
+    than by when it arrived. For each threshold, test just before and after it, with the message on
+    time, late, reordered, repeated and lost. Where the receiver can drop a message and still report
+    success, the sender needs its own way to notice. Two periodic tasks with the same period can
+    collide every time. Derive each timeout from the measured worst case of what it waits for, and
+    record that source next to the number.
+12. **Long-lived processes.** `ws-server` and the Octane workers keep state between messages;
+    `App\Support\Setting` is cached for the lifetime of its container scope. Test a change made by
+    another process, through the long-lived process. Run integration checks with WebSocket enabled:
+    it is a separate entrance, where the request middleware that trims strings and empties values
+    does not run, so test malformed values on both.
+13. **Caps and batches.** For every cap, test the cap, one more and several times it, and say what
+    happens to the rest. If several nodes work on overlapping lists, give them different lists: a
+    shared item must not depend on its position or on the time the items before it take. After
+    simplifying a query, count its reads again.
+14. **State that can be entered can be left.** For each new flag, cache or mode, cover what already
+    existed when it was entered (open connections, stored rows, queued reports) and every way out of
+    it, including an answer that shows it was entered by mistake. A missing record (expired,
+    reconnected, unreadable) is not a report that something ended.
+15. **Evidence that can fail.** A probe or regression test counts once it fails on the version with
+    the defect and passes on a healthy case. An assertion that something did not happen needs a
+    control showing that the test would have noticed it, and that its setup reached the code. Run
+    the full suite when a signature or shared helper changes. Start mutation checks from a green run, and
+    read a compile error as neither caught nor survived. Call a failure pre-existing only after it
+    fails the same way on a clean HEAD in a writable checkout: a read-only mount alone fails the
+    email migration tests. For an intermittent failure, repeat both versions under the same load.
+
+## Integration checks with real nodes
+
+- Build both sides from the trees under review, and run the scenario on the version before the fix
+  as well. Cover the mixed setups that exist: node versions, both kernels, plain TCP, CDN or UDP.
+- Give every container a fixed IP, because a freed one is reused at once, and every scenario its own
+  account. Wait at least 75 seconds after killing a client, or its half-open connection still counts.
+- Give runs that can overlap their own container names and their own new directories.
+- When a result is unexpected, find its cause before explaining it. It has been the setup several
+  times, and a defect several times.
+
+## Device-limit decisions
+
+Made or accepted by the user. Quote them when a review raises the point again; changing one is the user's call.
+
+- A limit of N means N connected devices, whether or not they send anything. An IPv4 and an IPv6
+  address are one device. A newcomer takes precedence over the device it replaces.
+- A limit exceeded on a single node bans at once. Only a conflict across nodes gets a handoff.
+- The panel is always the newest part: an old panel with a newer node does not occur. A panel and
+  nodes that change the `device_handoff_v1` messages are released together.
+- Nodes without handoff keep their own rules, including bans they start themselves while a device of
+  the account changes networks. The panel does not hide IPs from them.
+- A legacy node is judged by dropping the user briefly, by continued uplink, and by the 20-minute
+  residual time. One of two address families disappearing there is not a departure.
+- A second violation while the panel is unreachable replaces the first, and its ban counts from it.
+- Bans last `device_ban_minutes`, 5 by default. A node whose clock is ahead by more than a whole ban
+  can get one punished twice; left as is. The user list shows the status; there is no ban history.
+
+## Reporting
+
+- Lead with what the user or their customers would notice, in plain Chinese: who is banned or not,
+  after how long, under which setup.
+- Keep defects, test gaps and accepted limits apart. A mutation that no test caught is a test gap:
+  say that the code was right and whether a test was added.
+- Say when a number is measured, simulated or derived. Without production data, describe what
+  triggers a case instead of estimating how often it happens.
+- When a fix differs from the one proposed, say so and why.
+
+## Commits
+
+Split commits so that each stands on its own: run its tests, and compare the final tree with the
+working tree from before the split. The local shell is zsh, which does not split unquoted variables,
+so put multi-path commands in a `bash` script and check the file list of each commit.
