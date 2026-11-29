@@ -160,16 +160,17 @@ class AdminListTrafficTest extends TestCase
         $this->assertArrayNotHasKey(999999, $listed);
 
         // Only the bans of the listed users are read.
-        Redis::enableEvents();
+        Redis::connection()->setEventDispatcher(app('events'));
         $reads = [];
         Redis::listen(function ($command) use (&$reads): void {
             if (in_array('device:bans', array_map(fn ($p) => is_string($p) ? $p : '', $command->parameters), true)) {
-                $reads[] = $command->command;
+                $reads[] = strtolower($command->command);
             }
         });
+        Redis::zrange('device:bans', 0, 0); // noticed, so reading all bans would be too
         $this->assertSame([], $until('user/fetch?pageSize=50&current=99')->all());
         $until();
-        $this->assertNotContains('zrangebyscore', $reads);
+        $this->assertSame(['zrange'], $reads);
 
         // The list is shown without the status if it cannot be read.
         Redis::del('device:bans');

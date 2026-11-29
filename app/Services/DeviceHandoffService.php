@@ -312,10 +312,16 @@ class DeviceHandoffService
                 $state['active'][$ip] = max($state['active'][$ip] ?? 0, $at);
             }
             $state['active'] = array_filter($state['active'], static fn ($at) => $at >= $now - self::ACTIVE_MS);
+            // Not left over from the change: used, or still connected, long after it.
+            $elapsed = $now - $state['started_at'] + self::TIMER_SLACK_MS;
+            foreach (($elapsed >= self::CONNECTED_MS ? array_fill_keys($live, $now) : [])
+                + array_filter($uplink, static fn ($at) => $at > $state['started_at'] + self::SETTLE_MS) as $ip => $at) {
+                $state['settled'][$ip] = max($state['settled'][$ip] ?? 0, $at);
+            }
+            $state['settled'] = array_filter($state['settled'] ?? [], static fn ($at) => $at >= $now - self::ACTIVE_MS);
 
             $sources = $bans->getAdmissionSources($userId);
             $proven = $this->proven($state, $sources, $now);
-            $elapsed = $now - $state['started_at'] + self::TIMER_SLACK_MS;
             $connected = $elapsed >= self::CONNECTED_MS ? $this->connected($state, $sources, $now) : [];
             $inUse = array_values(array_unique([...$connected, ...$proven]));
             $since = $now - $state['strike_at'];
@@ -367,7 +373,10 @@ class DeviceHandoffService
      * is then a new conflict (see forgetOrigin). Only nodes whose IPs predate
      * the conflict are asked, and only if they hold a single device between
      * them: one device can be connected to several nodes, but a second one
-     * would be interrupted for nothing.
+     * would be interrupted for nothing. The same goes for that device unless
+     * the others are all in use: the newcomer can have left one of the handoff
+     * nodes, and the legacy nodes' device would return while the connection it
+     * left there is still open.
      *
      * @return array<int, array{until: int, tries: int}> the state's disconnects
      */
@@ -381,11 +390,8 @@ class DeviceHandoffService
         if (self::count($legacy) !== 1 || self::count($sources) <= $limit || self::count($others) > $limit) {
             return $disconnects;
         }
-        $active = array_filter(
-            array_diff(array_merge([], ...array_values($others)), ...array_values($legacy)),
-            static fn ($ip) => ($state['active'][$ip] ?? 0) >= $now - self::ACTIVE_MS
-        );
-        if ($active === []) {
+        $inUse = array_diff(self::inUse($state, $others, $now), ...array_values($legacy));
+        if (DeviceStateService::countDevices($inUse) < $limit) {
             return $disconnects;
         }
         foreach (array_keys($legacy) as $nodeId) {
@@ -485,12 +491,7 @@ class DeviceHandoffService
         $interval = max(180000, 3000 * (int) admin_setting('server_push_interval', 60));
         $legacy = $sources[$node->id] ?? [];
         if ($previous >= $now - $interval && $legacy !== []) {
-            $proven = [];
-            foreach ($sources as $nodeId => $ips) {
-                if ($nodeId !== $node->id) {
-                    array_push($proven, ...array_filter($ips, static fn ($ip) => ($state['active'][$ip] ?? 0) >= $now - self::ACTIVE_MS));
-                }
-            }
+            $proven = self::inUse($state, array_diff_key($sources, [$node->id => true]), $now);
             $proven = self::withSlot($proven, $state['candidate'], $sources);
             // The uplink could come from any of the node's IPs, so every one of
             // them must exceed the limit together with the proven IPs.
@@ -502,6 +503,23 @@ class DeviceHandoffService
             }
         }
         $this->save($userId, $state, $state['sources'], false);
+    }
+
+    /**
+     * The IPs of these nodes that are in use. A device that changed networks was
+     * active on its earlier IP shortly before, so that does not count unless it
+     * is the newcomer's or there is no other device it could have come from.
+     *
+     * @param array<int, list<string>> $sources
+     * @return list<string>
+     */
+    private static function inUse(array $state, array $sources, int $now): array
+    {
+        $ips = array_values(array_unique(array_merge([], ...array_values($sources))));
+        $newcomer = DeviceStateService::countDevices($ips) <= 1 ? $ips : self::slot($state['candidate'] ?? ['ip' => null]);
+        return array_values(array_filter($ips, static fn ($ip) => max(
+            $state['settled'][$ip] ?? 0, in_array($ip, $newcomer, true) ? $state['active'][$ip] ?? 0 : 0
+        ) >= $now - self::ACTIVE_MS));
     }
 
     private static function count(array $sources): int
@@ -635,8 +653,9 @@ class DeviceHandoffService
             // When uplink from too many devices was first found, or 0.
             'strike_at' => 0,
             // When the conflict began, the IPs each node reported then, the last
-            // uplink report of each legacy node and the last activity of each IP.
-            'conflict_at' => $now, 'origin' => $sources, 'uplink' => [], 'active' => [],
+            // uplink report of each legacy node and the last activity of each IP,
+            // at any time and once the change has settled.
+            'conflict_at' => $now, 'origin' => $sources, 'uplink' => [], 'active' => [], 'settled' => [],
             // Legacy node ID => end of its last disconnect and how many were sent.
             'disconnects' => [],
             'sources' => $sources, 'answers' => [], 'candidate' => null, 'notify' => $nodeId,

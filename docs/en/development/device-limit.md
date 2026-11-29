@@ -238,7 +238,9 @@ TCP connection on the node's ports last acknowledged anything. A connection is
 identified by the node's port and the client's address and port, so connections that
 drain on an earlier port after a change are still recognized. The exception is a new
 session inside an existing AnyTLS, Mieru or ShadowTLS connection from before the change with
-sing-box, which does not pass on the port: nothing is known about its client. Nodes send TCP keepalives
+sing-box, which does not pass on the port, or one whose destination is a FakeIP address:
+nothing is known about its client. The same goes for a client that is connected to
+several addresses of the node from one port. Nodes send TCP keepalives
 after 30 idle seconds, every 10 seconds, and a client that answered within 45 seconds is
 connected. The client's system answers, so a phone that is asleep or an app in the
 background is connected too. A connection whose client has been silent longer, with at
@@ -290,7 +292,8 @@ Nodes with and without the protocol can serve the same account. A move to a hand
 node is handled as above whichever node held the earlier IP. A legacy node keeps its
 own rules: it rejects and reports any new connection that exceeds the limit in its
 latest panel snapshot, including a new connection from the earlier IP after a move
-away. Moves to a legacy node therefore have no handoff, and the panel bans as before
+away, and one from another device of the account while an IP left behind on a handoff
+node still counts. Moves to a legacy node therefore have no handoff, and the panel bans as before
 when a legacy node reports a conflicting IP that it did not report when the conflict
 began.
 
@@ -315,8 +318,14 @@ WebSocket reconnect or expiry, does not count as a disappearance either; the rev
 then stays open until the node reports or 1,200 seconds pass, and admissions and
 reports in between keep the node's IPs from the start of the conflict. The legacy nodes whose IPs
 of the user were all reported when the conflict began must hold a single device between
-them, and the count must fit the limit without them. Otherwise nothing is disconnected,
+them, the count must fit the limit without them, and the devices on handoff nodes that
+are in use must reach the limit. Otherwise nothing is disconnected,
 so another device of the account is not interrupted, whichever of these nodes it uses.
+A device that moved between two handoff nodes was active on its earlier IP shortly
+before, so apart from the newcomer's, an IP is in use only if it sent client data more
+than 35 seconds after the request, or its client is connected 90 seconds after it, and
+that was at most 120 seconds ago. If the handoff nodes hold a single device, any activity
+in the last 120 seconds counts. A new newcomer starts this over.
 A dead connection then ends by its own timeout, and sharing is found by the signals
 below.
 
@@ -325,8 +334,8 @@ Two further signals ban whichever node triggers them:
 - Continued uplink. Traffic reports from a legacy node are considered from 35
   seconds after the conflict begins. The first with uplink (raw bytes above zero)
   marks the start of an interval; the next, at most the larger of 180 seconds and
-  three push intervals later, bans if enough IPs that were active on handoff nodes in
-  the last 120 seconds exceed the limit together with one device on the legacy node.
+  three push intervals later, bans if enough IPs in use on handoff nodes, as defined
+  above, exceed the limit together with one device on the legacy node.
   With the default 60-second push interval this takes at most about 155 seconds of
   continuous use. An IP on a handoff node whose client is connected counts as active.
   Traffic is per user, so if any of the node's IPs would fit the
@@ -362,7 +371,8 @@ have become longer. If the panel does not turn a report into an active ban, the 
 own ban ends by the panel's current setting, and after five minutes at the latest. The
 panel keeps the end of a ban for another 24 hours, so a late report of a violation from
 before that end does not start a second ban. Legacy nodes send no duration: their own bans last three minutes, and
-the panel keeps the earlier of that and its setting.
+the panel keeps the earlier of that and its setting. Violations from before the panel
+first answered are queued as well, if its first `device-bans` request failed.
 
 The user list in the admin shows the end of an active ban (`device_ban_until` in
 `user/fetch`, Unix seconds or null) next to the device count until it passes. Dropping a

@@ -893,6 +893,107 @@ class DeviceBanTest extends TestCase
         $this->assertSame($before['disconnects'], $after['disconnects']);
     }
 
+    public function test_handoff_does_not_take_a_move_between_handoff_nodes_for_one_from_the_legacy_node(): void
+    {
+        // Limit 2. One device stays on the legacy node, another moves from A to B.
+        // Seconds since, IPs with uplink as IP => idle seconds, IPs with a connected client.
+        $old = '198.51.100.1';
+        $new = '203.0.113.2';
+        foreach ([
+            // Uplink from before the change, or until shortly after, proves nothing.
+            'left behind' => [[7, 17, 65, 95, 125], fn ($t) => [$old => $t], fn ($t) => [], false],
+            'lingering' => [[7, 17, 36, 65, 95, 125], fn ($t) => [$old => max(0, $t - 35)], fn ($t) => [], false],
+            // A dead client is noticed late.
+            'dead client' => [[7, 17, 40, 89.4], fn ($t) => [], fn ($t) => [$old], false],
+            // A third device really uses A, so the legacy node's can be left behind.
+            'uplink' => [[7, 17, 36], fn ($t) => [$old => 0.5], fn ($t) => [], true],
+            'connected' => [[7, 17, 65, 89.6], fn ($t) => [], fn ($t) => [$old], true],
+            // The newcomer counts from the start.
+            'newcomer quiet since' => [[7, 36], fn ($t) => [$old => 0.5], fn ($t) => [], true, 30],
+            // It did, but stopped.
+            'stopped' => [[36.001], fn ($t) => [$old => 1.002], fn ($t) => [], false],
+        ] as $case => $row) {
+            [$checks, $uplink, $live, $asked] = $row;
+            $user = $this->makeUser('elsewhere-' . crc32($case) . '@example.com');
+            $user->update(['device_limit' => 2]);
+            [$legacy, $a, $b] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+            $this->freezeTime();
+            $this->enableHandoff($a, $b);
+            $this->reportHandoffIPs($legacy, $user, ['192.0.2.1'], 1);
+            $this->reportHandoffIPs($a, $user, [$old], 1);
+            $this->admitHandoff($b, $user, $new)->assertJsonPath('decision', 'wait');
+            $this->travel(2)->seconds();
+            $this->admitHandoff($b, $user, $new)->assertJsonPath('decision', 'allow');
+            $this->reportHandoffIPs($b, $user, [$new], 1);
+            foreach ($checks as $at) {
+                $this->assertArrayNotHasKey($user->id, $this->handoffBans($legacy), "{$case}, before {$at}");
+                $idle = array_map(fn ($seconds) => (int) round($seconds * 1000), $uplink($at));
+                $this->checkHandoff($user, $at, [[$a, [$old], $idle, $live($at)], [$b, [$new], [$new => 1000 * ($row[4] ?? 0)]]]);
+            }
+            $this->assertSame($asked, isset($this->handoffBans($legacy)[$user->id]), $case);
+            $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id), $case);
+        }
+    }
+
+    public function test_handoff_legacy_uplink_does_not_count_the_ip_another_device_left(): void
+    {
+        $old = '198.51.100.1';
+        $new = '203.0.113.2';
+        foreach (['left behind' => false, 'in use' => true] as $case => $used) {
+            $user = $this->makeUser('uplink-' . crc32($case) . '@example.com');
+            $user->update(['device_limit' => 2]);
+            [$legacy, $a, $b] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+            $this->freezeTime();
+            $this->enableHandoff($a, $b);
+            $this->reportHandoffIPs($legacy, $user, ['192.0.2.1'], 1);
+            $this->reportHandoffIPs($a, $user, [$old], 1);
+            $this->admitHandoff($b, $user, $new);
+            $this->travel(2)->seconds();
+            $this->admitHandoff($b, $user, $new);
+            $this->reportHandoffIPs($b, $user, [$new], 1);
+            // The legacy node's own device sends all the time.
+            foreach ([7, 36, 65, 95] as $at) {
+                $this->checkHandoff($user, $at, [[$a, [$old], [$old => $used ? 0 : $at * 1000]], [$b, [$new], [$new]]]);
+                if (!Redis::exists("device:handoff:user:{$user->id}")) {
+                    break;
+                }
+                $this->reportHandoffTraffic($legacy, $user, 100, 0);
+            }
+            $this->assertSame($used, app(DeviceBanService::class)->activeDeadline($user->id) !== null, $case);
+        }
+    }
+
+    public function test_handoff_new_candidate_forgets_what_had_settled_before(): void
+    {
+        $user = $this->makeUser();
+        $user->update(['device_limit' => 2]);
+        [$legacy, $a, $b] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+        $this->freezeTime();
+        $this->enableHandoff($a, $b);
+        foreach ([[$legacy, '192.0.2.1'], [$a, '198.51.100.1'], [$b, '203.0.113.2']] as [$node, $ip]) {
+            $this->reportHandoffIPs($node, $user, [$ip], 1);
+        }
+        $this->checkHandoff($user, 40, [[$a, ['198.51.100.1'], ['198.51.100.1']], [$b, ['203.0.113.2'], []]]);
+        $before = $this->handoffState($user);
+        $this->assertSame(['198.51.100.1'], array_keys($before['settled']));
+        // The device seen on A can be the one that now moved to B.
+        $this->admitHandoff($b, $user, '203.0.113.2', ['203.0.113.2']);
+        $after = $this->handoffState($user);
+        $this->assertNotSame($before['id'], $after['id']);
+        $this->assertSame($before['active'], $after['active']);
+        $this->assertSame([], $after['settled']);
+    }
+
+    public function test_handoff_state_stored_before_settled_activity_was_recorded_is_accepted(): void
+    {
+        [$user, $a, $b] = $this->startHandoff('stored');
+        $state = $this->handoffState($user);
+        unset($state['settled']);
+        Redis::set("device:handoff:user:{$user->id}", json_encode($state, JSON_THROW_ON_ERROR));
+        $this->checkHandoff($user, 7, [[$a, ['192.0.2.1'], ['192.0.2.1']], [$b, ['198.51.100.2'], ['198.51.100.2']]]);
+        $this->assertSame([], $this->handoffState($user)['settled']);
+    }
+
     public function test_handoff_bans_continued_uplink_on_a_legacy_node(): void
     {
         $logged = $this->captureBanLogs();
