@@ -51,7 +51,7 @@ class ConfigSave extends FormRequest
         'server_pull_interval' => 'integer',
         'server_push_interval' => 'integer',
         'device_limit_mode' => 'integer',
-        'device_ban_minutes' => 'nullable|integer|between:1,1440',
+        'device_ban_minutes' => ['nullable', 'integer', 'regex:/^[0-9]+$/', 'between:1,1440'],
         'server_ws_enable' => 'boolean',
         'server_ws_url' => 'nullable|url',
         // frontend

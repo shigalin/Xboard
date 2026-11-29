@@ -207,12 +207,16 @@ class DeviceHandoffService
         $now = self::now();
         Redis::zremrangebyscore($key, '-inf', $now);
         $checks = [];
-        foreach (Redis::zrange($key, 0, 127) as $id) {
-            $state = $this->load((int) $id);
-            if ($state && isset($state['sources'][$nodeId])) {
-                $checks[] = [
-                    'id' => $state['id'], 'user_id' => (int) $id, 'next_ms' => self::nextCheck($state, $now),
-                ];
+        // Every node gets all of its users, in the same order: an answer counts
+        // only together with the other nodes' answers about the same user.
+        $ids = array_map('intval', Redis::zrange($key, 0, -1));
+        sort($ids);
+        foreach (array_chunk($ids, 500) as $chunk) {
+            foreach (array_combine($chunk, Redis::mget(array_map($this->key(...), $chunk))) as $id => $value) {
+                $state = self::decode($value);
+                if ($state && isset($state['sources'][$nodeId])) {
+                    $checks[] = ['id' => $state['id'], 'user_id' => $id, 'next_ms' => self::nextCheck($state, $now)];
+                }
             }
         }
         return $checks;
@@ -240,12 +244,14 @@ class DeviceHandoffService
     public function answers(Server $node, array $answers): bool
     {
         $deadline = hrtime(true) + self::ANSWER_WAIT_MS * 1000000;
+        $users = ServerService::getAvailableUsers($node, array_column($answers, 'user_id'))->keyBy('id');
         if (self::relayed($node)) {
             $answers = array_map(static fn (array $answer) => ['live' => []] + $answer, $answers);
         }
         while (true) {
             $answers = array_filter($answers, fn (array $answer) => !$this->answer(
-                $node, $answer['user_id'], $answer['id'], $answer['sequence'], $answer['ips'], $answer['active'], $answer['live']
+                $node, $answer['user_id'], $answer['id'], $answer['sequence'], $answer['ips'], $answer['active'], $answer['live'],
+                (int) ($users->get($answer['user_id'])?->device_limit ?? 0)
             ));
             if ($answers === []) {
                 return true;
@@ -270,17 +276,16 @@ class DeviceHandoffService
     }
 
     /** Returns false only when another request holds the user's lock. */
-    private function answer(Server $node, int $userId, string $id, int $sequence, array $ips, array $active, array $live): bool
+    private function answer(Server $node, int $userId, string $id, int $sequence, array $ips, array $active, array $live, int $limit): bool
     {
         $processed = false;
-        $this->locked($userId, function () use ($node, $userId, $id, $sequence, $ips, $active, $live, &$processed) {
+        $this->locked($userId, function () use ($node, $userId, $id, $sequence, $ips, $active, $live, $limit, &$processed) {
             $processed = true;
             $state = $this->load($userId);
             if (!$state || $state['id'] !== $id || !isset($state['sources'][$node->id])) {
                 return;
             }
-            $user = ServerService::getAvailableUsers($node, [$userId])->first();
-            if (!$user || (int) $user->device_limit <= 0) {
+            if ($limit <= 0) {
                 return;
             }
             $bans = app(DeviceBanService::class);
@@ -309,7 +314,6 @@ class DeviceHandoffService
             $state['active'] = array_filter($state['active'], static fn ($at) => $at >= $now - self::ACTIVE_MS);
 
             $sources = $bans->getAdmissionSources($userId);
-            $limit = (int) $user->device_limit;
             $proven = $this->proven($state, $sources, $now);
             $elapsed = $now - $state['started_at'] + self::TIMER_SLACK_MS;
             $connected = $elapsed >= self::CONNECTED_MS ? $this->connected($state, $sources, $now) : [];
@@ -360,20 +364,21 @@ class DeviceHandoffService
     /**
      * Have legacy nodes drop the user briefly once a newcomer is in use. A dead
      * connection disappears for good. A device still in use returns, and its IP
-     * is then a new conflict (see forgetOrigin). Only nodes holding a single
-     * device that predates the conflict are asked, all of them together because
-     * one device can be connected to several nodes.
+     * is then a new conflict (see forgetOrigin). Only nodes whose IPs predate
+     * the conflict are asked, and only if they hold a single device between
+     * them: one device can be connected to several nodes, but a second one
+     * would be interrupted for nothing.
      *
      * @return array<int, array{until: int, tries: int}> the state's disconnects
      */
     private function disconnectLegacy(int $userId, array $state, array $sources, int $limit, int $now): array
     {
         $disconnects = $state['disconnects'];
-        $legacy = array_filter($sources, fn (array $ips, int $nodeId) => DeviceStateService::countDevices($ips) === 1
+        $legacy = array_filter($sources, fn (array $ips, int $nodeId) => $ips !== []
             && array_diff($ips, $state['origin'][$nodeId] ?? []) === []
             && !$this->allCapable([$nodeId]), ARRAY_FILTER_USE_BOTH);
         $others = array_diff_key($sources, $legacy);
-        if ($legacy === [] || self::count($sources) <= $limit || self::count($others) > $limit) {
+        if (self::count($legacy) !== 1 || self::count($sources) <= $limit || self::count($others) > $limit) {
             return $disconnects;
         }
         $active = array_filter(
@@ -673,7 +678,11 @@ class DeviceHandoffService
 
     private function load(int $userId): ?array
     {
-        $value = Redis::get($this->key($userId));
+        return self::decode(Redis::get($this->key($userId)));
+    }
+
+    private static function decode(mixed $value): ?array
+    {
         return $value ? json_decode($value, true, flags: JSON_THROW_ON_ERROR) : null;
     }
 

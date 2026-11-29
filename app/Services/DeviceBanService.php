@@ -26,22 +26,22 @@ class DeviceBanService
         if existing and (existing > now or tonumber(ARGV[4]) < existing) then
             return 0
         end
-        -- Retain expired deadlines until older online-IP reports have aged out.
-        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 300000)
+        -- Retain ended bans for as long as nodes report the violation behind
+        -- them, or it would be punished again.
+        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 86400000)
         redis.call('ZADD', KEYS[1], deadline, ARGV[1])
         -- A ban started under a longer setting must outlive this one.
         local last = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')[2]
-        redis.call('PEXPIREAT', KEYS[1], tonumber(last) + 300000)
+        redis.call('PEXPIREAT', KEYS[1], tonumber(last) + 86400000)
         return deadline
         LUA;
 
     /** How long new bans last, in minutes. Anything stored outside the valid range means the default. */
     public static function durationMinutes(): int
     {
-        $minutes = filter_var(admin_setting('device_ban_minutes', self::DEFAULT_MINUTES), FILTER_VALIDATE_INT, [
-            'options' => ['min_range' => 1, 'max_range' => self::MAX_MINUTES],
-        ]);
-        return $minutes === false ? self::DEFAULT_MINUTES : $minutes;
+        $stored = admin_setting('device_ban_minutes', self::DEFAULT_MINUTES);
+        $minutes = filter_var($stored, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => self::MAX_MINUTES]]);
+        return $minutes === false || is_bool($stored) ? self::DEFAULT_MINUTES : $minutes;
     }
 
     public static function durationMs(): int
@@ -50,19 +50,29 @@ class DeviceBanService
     }
 
     /**
-     * The end of each active ban, in Unix seconds. Display only: bans that
-     * cannot be read are left out.
+     * The end of these users' active bans, in Unix seconds. Display only: bans
+     * that cannot be read are left out.
      *
+     * @param list<int> $userIds
      * @return array<int, int> user ID => end
      */
-    public function activeUntil(): array
+    public function activeUntil(array $userIds): array
     {
+        if ($userIds === []) {
+            return [];
+        }
         try {
-            $active = Redis::zrangebyscore(self::KEY, '(' . (int) floor(microtime(true) * 1000), '+inf', ['withscores' => true]) ?: [];
+            $deadlines = Redis::pipeline(function ($pipe) use ($userIds): void {
+                foreach ($userIds as $id) {
+                    $pipe->zscore(self::KEY, $id);
+                }
+            });
         } catch (\Throwable $error) {
             BestEffortLog::write('warning', 'Could not load device bans for the user list', ['error' => $error::class]);
             return [];
         }
+        $now = (int) floor(microtime(true) * 1000);
+        $active = array_filter(array_combine($userIds, $deadlines), static fn ($until) => is_numeric($until) && $until > $now);
         return array_map(static fn ($until) => (int) ceil($until / 1000), $active);
     }
 
@@ -134,7 +144,8 @@ class DeviceBanService
 
     private function getBanDeadlines(): array
     {
-        return Redis::zrangebyscore(self::KEY, '-inf', '+inf', ['withscores' => true]);
+        // Older ones do not matter: online-IP reports from before them have aged out.
+        return Redis::zrangebyscore(self::KEY, (int) floor(microtime(true) * 1000) - 300000, '+inf', ['withscores' => true]);
     }
 
     /**

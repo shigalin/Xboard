@@ -159,10 +159,29 @@ class AdminListTrafficTest extends TestCase
         $this->assertSame([null, null, null], [$listed[$ended->id], $listed[$none->id], $listed[$other->id]]);
         $this->assertArrayNotHasKey(999999, $listed);
 
+        // Only the bans of the listed users are read.
+        Redis::enableEvents();
+        $reads = [];
+        Redis::listen(function ($command) use (&$reads): void {
+            if (in_array('device:bans', array_map(fn ($p) => is_string($p) ? $p : '', $command->parameters), true)) {
+                $reads[] = $command->command;
+            }
+        });
+        $this->assertSame([], $until('user/fetch?pageSize=50&current=99')->all());
+        $until();
+        $this->assertNotContains('zrangebyscore', $reads);
+
         // The list is shown without the status if it cannot be read.
         Redis::del('device:bans');
         Redis::set('device:bans', 'not a sorted set');
         $this->assertNull($until()[$active->id]);
+        $redis = Redis::getFacadeRoot();
+        Redis::shouldReceive('pipeline')->once()->andThrow(new \RuntimeException('connection lost'));
+        try {
+            $this->assertSame([], app(\App\Services\DeviceBanService::class)->activeUntil([$active->id]));
+        } finally {
+            Redis::swap($redis);
+        }
     }
 
     public function test_ban_duration_setting_is_validated_saved_and_returned(): void
@@ -174,7 +193,7 @@ class AdminListTrafficTest extends TestCase
             $this->postJson($this->endpoint('config/save'), ['device_ban_minutes' => $minutes])->assertOk();
             $this->assertSame($minutes, $saved());
         }
-        foreach ([0, 1441, -1, 1.5, 'x', [5]] as $minutes) {
+        foreach ([0, 1441, -1, 1.5, 'x', [5], [], true, false, '+5', '0x5'] as $minutes) {
             $this->postJson($this->endpoint('config/save'), ['device_ban_minutes' => $minutes])->assertStatus(422);
         }
         $this->assertSame(1440, $saved());

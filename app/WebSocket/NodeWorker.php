@@ -8,6 +8,7 @@ use App\Services\DeviceStateService;
 use App\Services\NodeRegistry;
 use App\Services\ServerService;
 use App\Support\BestEffortLog;
+use App\Support\Setting;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Redis;
 use Workerman\Connection\TcpConnection;
@@ -141,6 +142,7 @@ class NodeWorker
 
     public function onWebSocketConnect(TcpConnection $conn, $httpMessage): void
     {
+        self::refreshSettings();
         $queryString = '';
         if (is_string($httpMessage)) {
             $queryString = parse_url($httpMessage, PHP_URL_QUERY) ?? '';
@@ -273,8 +275,15 @@ class NodeWorker
         }
     }
 
+    /** This process outlives changes to the admin settings, which are kept per request. */
+    private static function refreshSettings(): void
+    {
+        app()->forgetInstance(Setting::class);
+    }
+
     public function onMessage(TcpConnection $conn, $data): void
     {
+        self::refreshSettings();
         $msg = json_decode($data, true);
         if (!is_array($msg)) {
             return;

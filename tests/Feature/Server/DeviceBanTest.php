@@ -11,6 +11,7 @@ use App\Services\NodeRegistry;
 use App\Services\ServerService;
 use App\Utils\Helper;
 use App\WebSocket\NodeEventHandlers;
+use App\WebSocket\NodeWorker;
 use Illuminate\Cache\Events\RetrievingKey;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -237,7 +238,7 @@ class DeviceBanTest extends TestCase
         };
         $this->assertSame([300000, 300000], [$delivered('GET'), $delivered('POST')]);
         foreach ([
-            [1, 1], ['10', 10], [1440, 1440], [0, 5], [1441, 5], [-1, 5], ['', 5], [null, 5], ['x', 5], ['5.5', 5], [[], 5], [['10'], 5], [['a' => 10], 5],
+            [1, 1], ['10', 10], [1440, 1440], [0, 5], [1441, 5], [-1, 5], ['', 5], [null, 5], ['x', 5], ['5.5', 5], [[], 5], [['10'], 5], [['a' => 10], 5], ['true', 5], ['false', 5], ['null', 5], ['5.0', 5],
         ] as [$stored, $minutes]) {
             admin_setting(['device_ban_minutes' => $stored]);
             $this->assertSame([$minutes * 60000, $minutes * 60000], [$delivered('GET'), $delivered('POST')], json_encode($stored));
@@ -304,9 +305,73 @@ class DeviceBanTest extends TestCase
         $bans->banConfirmedDevices($long->id, $node->id, 1, ['192.0.2.1', '192.0.2.2']);
         admin_setting(['device_ban_minutes' => 1]);
         $bans->banConfirmedDevices($short->id, $node->id, 1, ['192.0.2.1', '192.0.2.2']);
-        // Expired deadlines are kept five minutes longer than the last ban.
-        $this->assertEqualsWithDelta(86400000 + 300000, Redis::pttl('device:bans'), 5000);
+        // Ended bans are kept a day longer than the last one.
+        $this->assertEqualsWithDelta(86400000 + 86400000, Redis::pttl('device:bans'), 5000);
         $this->assertGreaterThan(80000000, $bans->activeDeadline($long->id) - (int) floor(microtime(true) * 1000));
+    }
+
+    public function test_late_report_of_a_punished_violation_does_not_start_another_ban(): void
+    {
+        admin_setting(['device_ban_minutes' => 1440]);
+        $node = $this->makeServer(1);
+        $bans = app(DeviceBanService::class);
+        // A node keeps a report that could not be delivered for a day.
+        foreach ([6, 60, 23 * 60] as $minutes) {
+            $user = $this->makeUser("late-{$minutes}@example.com");
+            $ended = (int) floor(microtime(true) * 1000) - $minutes * 60000;
+            Redis::zadd('device:bans', $ended, $user->id);
+            // Other bans start meanwhile.
+            $bans->banConfirmedDevices($this->makeUser("other-{$minutes}@example.com")->id, $node->id, 1, ['192.0.2.1', '192.0.2.2']);
+            $this->postJson('/api/v2/server/device-bans', $this->auth($node) + [
+                'device_bans' => [$user->id => $ended - 1 + 86400000], 'device_ban_duration_ms' => 86400000,
+            ])->assertOk();
+            $this->assertNull($bans->activeDeadline($user->id), "{$minutes} minutes");
+            // An ended ban has no other effect.
+            $this->assertArrayNotHasKey($user->id, $this->handoffBans($node));
+            $this->assertArrayNotHasKey($user->id, (array) ($bans->getDeviceSnapshot([$user->id])['device_bans'] ?? []));
+        }
+        // Nothing reports a violation from longer ago.
+        $user = $this->makeUser('ancient@example.com');
+        Redis::zadd('device:bans', (int) floor(microtime(true) * 1000) - 86400001, $user->id);
+        $bans->banConfirmedDevices($this->makeUser('last@example.com')->id, $node->id, 1, ['192.0.2.1', '192.0.2.2']);
+        $this->assertFalse(is_numeric(Redis::zscore('device:bans', $user->id)));
+    }
+
+    public function test_websocket_process_uses_settings_changed_after_it_started(): void
+    {
+        $reflection = new \ReflectionClass(NodeWorker::class);
+        $worker = $reflection->newInstanceWithoutConstructor();
+        $reflection->getProperty('handlers')->setValue($worker, ['report.devices' => [NodeEventHandlers::class, 'handleDeviceReport']]);
+        [$user, $a, $b] = [$this->makeUser(), $this->makeServer(1), $this->makeServer(1)];
+        $open = function (Server $node): array {
+            [$socket, $peer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($peer, false);
+            $connection = new TcpConnection(new Select(), $socket);
+            $connection->nodeId = $node->id;
+            return [$connection, $peer];
+        };
+        // The admin's request runs in another process.
+        $change = fn (array $settings) => (new \App\Support\Setting())->save($settings);
+
+        admin_setting(['device_ban_minutes' => 1440]);
+        $this->assertSame(1440, (int) admin_setting('device_ban_minutes'));
+        $change(['device_ban_minutes' => 1]);
+        [[$connA], [$connB]] = [$open($a), $open($b)];
+        foreach ([[$connA, '192.0.2.1'], [$connB, '198.51.100.2']] as [$connection, $ip]) {
+            $worker->onMessage($connection, json_encode(['event' => 'report.devices', 'data' => ['device_sequence' => 1, 'devices' => [$user->id => [$ip]]]]));
+        }
+        $this->assertEqualsWithDelta(60000, app(DeviceBanService::class)->activeDeadline($user->id) - microtime(true) * 1000, 5000);
+
+        foreach (['test-node-token' => false, 'changed-node-token' => true] as $token => $accepted) {
+            admin_setting('server_token');
+            $change(['server_token' => 'changed-node-token']);
+            [$connection, $peer] = $open($a);
+            unset($connection->nodeId);
+            $worker->onWebSocketConnect($connection, '/?' . http_build_query(['token' => $token, 'node_id' => $a->id]));
+            $this->assertSame($accepted, str_contains((string) stream_get_contents($peer), 'auth.success'), $token);
+            NodeRegistry::remove($a->id, $connection);
+            admin_setting(['server_token' => 'test-node-token']);
+        }
     }
 
     public function test_ban_report_duration_must_be_plausible(): void
@@ -665,6 +730,26 @@ class DeviceBanTest extends TestCase
         $this->startLegacyConflict($legacy, $new, $user, ['192.0.2.1', '192.0.2.9']);
         $this->confirmHandoffActivity($new, $user, 2);
         $spared($user, $legacy, 'two devices');
+
+        // So it is if the other device is on another legacy node.
+        $user = $this->makeUser('apart@example.com');
+        $user->update(['device_limit' => 2]);
+        [$legacy, $second, $new] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+        $this->reportHandoffIPs($second, $user, ['192.0.2.9'], 1);
+        $this->startLegacyConflict($legacy, $new, $user);
+        $this->confirmHandoffActivity($new, $user, 2);
+        $spared($user, $legacy, 'devices apart');
+        $spared($user, $second, 'devices apart');
+
+        // Or if one of two nodes with the same device also has the other one.
+        $user = $this->makeUser('partly@example.com');
+        $user->update(['device_limit' => 2]);
+        [$legacy, $second, $new] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+        $this->reportHandoffIPs($second, $user, ['192.0.2.1', '192.0.2.9'], 1);
+        $this->startLegacyConflict($legacy, $new, $user);
+        $this->confirmHandoffActivity($new, $user, 2);
+        $spared($user, $legacy, 'devices partly apart');
+        $spared($user, $second, 'devices partly apart');
 
         // The conflict would remain without the legacy node.
         $user = $this->makeUser('remains@example.com');
@@ -1049,6 +1134,62 @@ class DeviceBanTest extends TestCase
             }
             $this->assertSame($banned, isset($this->handoffBans($a)[$user->id]), $case);
         }
+    }
+
+    public function test_handoff_lists_every_user_to_every_node_in_the_same_order(): void
+    {
+        [$a, $b] = [$this->makeServer(1), $this->makeServer(1)];
+        $this->freezeTime();
+        $this->enableHandoff($a, $b);
+        $users = [];
+        for ($i = 0; $i < 260; $i++) {
+            $users[] = $this->makeUser("many-{$i}@example.com")->id;
+        }
+        $alive = fn (array $ids, string $ip) => ['device_sequence' => 1, 'device_full_snapshot' => true, 'alive' => array_fill_keys($ids, [$ip])];
+        $this->postJson('/api/v2/server/report', $this->auth($a) + $alive($users, '192.0.2.1'))->assertOk();
+        $this->postJson('/api/v2/server/report', $this->auth($b) + $alive(array_reverse($users), '198.51.100.2'))->assertOk();
+        $checks = fn (Server $node) => $this->getJson('/api/v2/server/device-handoff?' . http_build_query($this->auth($node)))->assertOk()->json('checks');
+        $this->assertSame($users, array_column($checks($a), 'user_id'));
+        $this->assertSame($checks($a), $checks($b));
+
+        // Saving a state does not move its user to another place.
+        $state = $this->handoffState(User::find($users[0]));
+        $answer = ['id' => $state['id'], 'user_id' => $users[0], 'sequence' => 2, 'ips' => ['192.0.2.1'], 'active' => [], 'live' => []];
+        $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['answers' => [$answer]])->assertOk()->assertJsonPath('checks', []);
+        $this->assertSame($users, array_column($checks($a), 'user_id'));
+
+        // Nodes answer in requests of at most 128 users each.
+        $this->travel(95)->seconds();
+        $states = array_column($checks($a), 'id', 'user_id');
+        foreach (array_chunk($users, 128) as $batch) {
+            foreach ([[$a, '192.0.2.1'], [$b, '198.51.100.2']] as [$node, $ip]) {
+                $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['answers' => array_map(fn (int $id) => [
+                    'id' => $states[$id], 'user_id' => $id, 'sequence' => 3, 'ips' => [$ip], 'active' => [], 'live' => [$ip],
+                ], $batch)])->assertOk();
+            }
+        }
+        $this->assertEqualsCanonicalizing($users, array_keys($this->handoffBans($a)));
+        $this->assertSame([], $checks($a));
+    }
+
+    public function test_handoff_ignores_answers_about_users_the_node_does_not_serve(): void
+    {
+        [$user, $a, $b] = $this->startHandoff('moved');
+        $other = $this->makeUser('unlimited@example.com');
+        $user->update(['group_id' => 2]);
+        $answers = fn (Server $node, string $ip) => $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['answers' => [
+            ['id' => $this->handoffState($user)['id'], 'user_id' => $user->id, 'sequence' => 5, 'ips' => [$ip], 'active' => [], 'live' => [$ip]],
+            ['id' => 'x', 'user_id' => $other->id, 'sequence' => 6, 'ips' => [], 'active' => [], 'live' => []],
+            ['id' => 'x', 'user_id' => 999999, 'sequence' => 7, 'ips' => [], 'active' => [], 'live' => []],
+        ]])->assertOk();
+        $this->travelHandoff($user, 95);
+        $answers($a, '192.0.2.1');
+        $answers($b, '198.51.100.2');
+        $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id));
+        $user->update(['group_id' => 1]);
+        $answers($a, '192.0.2.1');
+        $answers($b, '198.51.100.2');
+        $this->assertNotNull(app(DeviceBanService::class)->activeDeadline($user->id));
     }
 
     public function test_handoff_connected_client_and_uplink_elsewhere_are_two_devices(): void

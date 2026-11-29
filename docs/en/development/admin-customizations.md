@@ -284,7 +284,7 @@ traffic-exceeded check (`CheckTrafficExceeded`) skip users whose `group_id` is
 ## Device-limit bans
 
 `user/fetch` returns `device_ban_until`, the end of the user's active device-limit ban
-in Unix seconds, or null. It is read from Redis after the page is loaded and outside the
+in Unix seconds, or null. The bans of the listed users are read from Redis after the page is loaded and outside the
 `admin.user.fetch.query` hook; if Redis cannot be read, the list is returned without it.
 The devices cell shows it as a badge, which removes itself when the ban ends, because
 the list is not polled. It relies on the browser's clock. New bans appear when the list

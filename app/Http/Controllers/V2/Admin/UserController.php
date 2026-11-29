@@ -264,7 +264,7 @@ class UserController extends Controller
             return [$users, $traffic];
         });
 
-        $bans = app(DeviceBanService::class)->activeUntil();
+        $bans = app(DeviceBanService::class)->activeUntil($users->getCollection()->pluck('id')->all());
         $users->getCollection()->transform(function ($user) use ($traffic, $bans): array {
             $usage = $traffic->get($user->id);
             $user->setAttribute('used_node_count', (int) ($usage?->used_node_count ?? 0));

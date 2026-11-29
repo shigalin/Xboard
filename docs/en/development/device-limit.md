@@ -173,7 +173,9 @@ return [
 
 ## Cross-node IP changes
 
-Nodes and the panel negotiate device handoff support during the handshake.
+Nodes and the panel negotiate device handoff support during the handshake. A node in
+machine mode also starts if its handshake fails. It then runs without handoff and
+repeats the handshake after 5 seconds, doubling the delay up to a minute.
 When the local IP count fits the limit but a panel snapshot contains a conflicting
 IP, the incoming node requests a handoff. The panel allows at most one additional
 IP per account two seconds after the request if the conflict is still unresolved.
@@ -220,9 +222,20 @@ with its open IPs and, for each that sent client data, how long ago (`idle_ms`).
 Downlink, TCP keepalives and data sent to a dead connection are not client data.
 Independent node sequences protect each user's live set from late periodic reports.
 
+The response lists all of the node's users under review, ordered by ID. A node answers
+in that order, at most 128 users per request, and reads each user's connections when it
+builds that user's request. Nodes that share users therefore answer about the same one
+at about the same time. A failed request does not hold back the ones after it.
+`next_ms` counts from the response, however long the answers take. The `checks` in the
+response to answers are always empty.
+
 The answer also lists the open IPs whose clients are known to be connected (`live`).
 On Linux the node asks the kernel, through `sock_diag`, how long ago the client of each
-TCP connection on the node's port last acknowledged anything. Nodes send TCP keepalives
+TCP connection on the node's ports last acknowledged anything. A connection is
+identified by the node's port and the client's address and port, so connections that
+drain on an earlier port after a change are still recognized. The exception is a new
+session inside an existing AnyTLS, Mieru or ShadowTLS connection from before the change with
+sing-box, which does not pass on the port: nothing is known about its client. Nodes send TCP keepalives
 after 30 idle seconds, every 10 seconds, and a client that answered within 45 seconds is
 connected. The client's system answers, so a phone that is asleep or an app in the
 background is connected too. A connection whose client has been silent longer, with at
@@ -241,10 +254,11 @@ Nothing is known about the client, and `live` omits the IP, when:
   connection is the relay's, under another address;
 - the transport is not plain TCP (WebSocket, gRPC, HTTPUpgrade, XHTTP), because it can
   run through a CDN;
-- the protocol or the flow uses UDP (Hysteria, TUIC, native Shadowsocks, Snell or SOCKS
-  UDP). Only UDP carried by VMess, VLESS, Trojan and AnyTLS, or by Xray over TCP, is
-  tied to its TCP connection. Naive is left out because it serves HTTP/2 and HTTP/3
-  together;
+- the protocol or the flow uses UDP underneath: Hysteria, TUIC, Mieru with UDP
+  transport, or native Shadowsocks or SOCKS UDP. What the client sends through the
+  tunnel does not matter: UDP carried by VMess, VLESS, Trojan, AnyTLS, Snell, Mieru with
+  TCP transport, or by Xray over TCP, is tied to its TCP connection. Naive is left out
+  because it serves HTTP/2 and HTTP/3 together;
 - an XUDP flow outlives the connection that carried it, or the node cannot read socket
   diagnostics.
 
@@ -296,10 +310,12 @@ the disconnect ahead, cannot cause a ban. It is retried 60 seconds after it ends
 most three times per conflict. Losing the node's records without a report, through a
 WebSocket reconnect or expiry, does not count as a disappearance either; the review
 then stays open until the node reports or 1,200 seconds pass, and admissions and
-reports in between keep the node's IPs from the start of the conflict. The node must hold a single device of the user, whose
-IPs it already reported when the conflict began, and the count must fit the limit
-without all such legacy nodes. Otherwise nothing is disconnected, so another device
-of the account is not interrupted.
+reports in between keep the node's IPs from the start of the conflict. The legacy nodes whose IPs
+of the user were all reported when the conflict began must hold a single device between
+them, and the count must fit the limit without them. Otherwise nothing is disconnected,
+so another device of the account is not interrupted, whichever of these nodes it uses.
+A dead connection then ends by its own timeout, and sharing is found by the signals
+below.
 
 Two further signals ban whichever node triggers them:
 
@@ -329,7 +345,8 @@ channel fails, including when WebSocket debug logging is enabled.
 
 A ban lasts as long as the panel setting `device_ban_minutes` (1 to 1440 minutes, 5
 by default; any other stored value means the default). Admins change it in the node
-settings. Changes apply to new bans. The `device-bans` response sends it to nodes as
+settings. Changes apply to new bans, including those the WebSocket process starts: it
+reads the settings anew for each connection and message. The `device-bans` response sends it to nodes as
 `device_ban_duration_ms`; they read it at startup and every minute, and use it for the
 bans they start themselves. Without a value, for example before the first response, a
 node uses 5 minutes.
@@ -339,7 +356,9 @@ setting from the violation, so a node that has not yet received a change still r
 in the right ban. While the panel cannot be reached, a node keeps reporting a ban for
 24 hours, the longest setting, even after its own has ended, because the setting may
 have become longer. If the panel does not turn a report into an active ban, the node's
-own ban ends by the panel's current setting, and after five minutes at the latest. Legacy nodes send no duration: their own bans last three minutes, and
+own ban ends by the panel's current setting, and after five minutes at the latest. The
+panel keeps the end of a ban for another 24 hours, so a late report of a violation from
+before that end does not start a second ban. Legacy nodes send no duration: their own bans last three minutes, and
 the panel keeps the earlier of that and its setting.
 
 The user list in the admin shows the end of an active ban (`device_ban_until` in
