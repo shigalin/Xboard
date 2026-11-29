@@ -281,6 +281,19 @@ incremental sync (`NodeSyncService::notifyUserChanged`) and the
 traffic-exceeded check (`CheckTrafficExceeded`) skip users whose `group_id` is
 `0`, so their changes reach the node only at the next full sync.
 
+## Device-limit bans
+
+`user/fetch` returns `device_ban_until`, the end of the user's active device-limit ban
+in Unix seconds, or null. It is read from Redis after the page is loaded and outside the
+`admin.user.fetch.query` hook; if Redis cannot be read, the list is returned without it.
+The devices cell shows it as a badge, which removes itself when the ban ends, because
+the list is not polled. It relies on the browser's clock. New bans appear when the list
+is next fetched.
+
+The node settings page has a field for `device_ban_minutes`. The page saves all of its
+fields together, so an out-of-range value prevents the others from being saved until it
+is corrected. See [device-limit.md](device-limit.md) for what the setting does.
+
 ## Node version
 
 The node list shows the version of the node program each node runs.

@@ -11,30 +11,60 @@ use Illuminate\Support\Facades\Redis;
 class DeviceBanService
 {
     private const KEY = 'device:bans';
-    private const DURATION_MS = 300000;
-    public const LEGACY_DURATION_MS = 180000;
+    // A node that does not say how long its bans last. Those are kept as proposed.
+    private const LEGACY_DURATION_MS = 180000;
+    public const DEFAULT_MINUTES = 5;
+    public const MAX_MINUTES = 1440;
 
     private const START_BAN = <<<'LUA'
-        local now = tonumber(ARGV[3])
-        local duration = tonumber(ARGV[4])
-        local deadline = now + duration
-        local proposed = tonumber(ARGV[2])
-        if proposed > 0 then
-            deadline = math.min(deadline, proposed)
-        end
+        local deadline, now = tonumber(ARGV[2]), tonumber(ARGV[3])
         if deadline <= now then
             return 0
         end
+        -- A violation from before the last ban ended was already punished.
         local existing = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[1]))
-        if existing and (existing > now or (proposed > 0 and proposed - tonumber(ARGV[5]) < existing)) then
+        if existing and (existing > now or tonumber(ARGV[4]) < existing) then
             return 0
         end
         -- Retain expired deadlines until older online-IP reports have aged out.
         redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 300000)
         redis.call('ZADD', KEYS[1], deadline, ARGV[1])
-        redis.call('PEXPIRE', KEYS[1], duration + 300000)
+        -- A ban started under a longer setting must outlive this one.
+        local last = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')[2]
+        redis.call('PEXPIREAT', KEYS[1], tonumber(last) + 300000)
         return deadline
         LUA;
+
+    /** How long new bans last, in minutes. Anything stored outside the valid range means the default. */
+    public static function durationMinutes(): int
+    {
+        $minutes = filter_var(admin_setting('device_ban_minutes', self::DEFAULT_MINUTES), FILTER_VALIDATE_INT, [
+            'options' => ['min_range' => 1, 'max_range' => self::MAX_MINUTES],
+        ]);
+        return $minutes === false ? self::DEFAULT_MINUTES : $minutes;
+    }
+
+    public static function durationMs(): int
+    {
+        return self::durationMinutes() * 60000;
+    }
+
+    /**
+     * The end of each active ban, in Unix seconds. Display only: bans that
+     * cannot be read are left out.
+     *
+     * @return array<int, int> user ID => end
+     */
+    public function activeUntil(): array
+    {
+        try {
+            $active = Redis::zrangebyscore(self::KEY, '(' . (int) floor(microtime(true) * 1000), '+inf', ['withscores' => true]) ?: [];
+        } catch (\Throwable $error) {
+            BestEffortLog::write('warning', 'Could not load device bans for the user list', ['error' => $error::class]);
+            return [];
+        }
+        return array_map(static fn ($until) => (int) ceil($until / 1000), $active);
+    }
 
     public function activeDeadline(int $userId): ?int
     {
@@ -107,7 +137,11 @@ class DeviceBanService
         return Redis::zrangebyscore(self::KEY, '-inf', '+inf', ['withscores' => true]);
     }
 
-    public function reportBans(Server $node, array $reports, int $reportedDuration = self::LEGACY_DURATION_MS): void
+    /**
+     * @param array<int, int> $reports user ID => the end of the node's own ban, in Unix milliseconds
+     * @param int|null $reportedDuration how long the node's bans last, null for a legacy node
+     */
+    public function reportBans(Server $node, array $reports, ?int $reportedDuration = null): void
     {
         $reports = array_filter(array_map('intval', $reports), static fn (int $until) => $until > 0);
         $eligible = ServerService::getAvailableUsers($node, array_keys($reports))
@@ -229,13 +263,21 @@ class DeviceBanService
      * @param array<int, int> $reports user ID => proposed deadline, 0 for the default
      * @param array<int, array<string, mixed>> $details extra log context per user
      */
-    private function publishNewBans(array $reports, string $source, int $nodeId, array $details = [], int $reportedDuration = self::DURATION_MS): void
+    private function publishNewBans(array $reports, string $source, int $nodeId, array $details = [], ?int $reportedDuration = null): void
     {
         $newBans = [];
+        $duration = self::durationMs();
         foreach ($reports as $id => $until) {
             // Use the panel clock for both ban deadlines and IP observations.
             $now = (int) floor(microtime(true) * 1000);
-            $deadline = (int) Redis::eval(self::START_BAN, 1, self::KEY, $id, $until, $now, self::DURATION_MS, $reportedDuration);
+            $start = $until > 0 ? $until - ($reportedDuration ?? self::LEGACY_DURATION_MS) : $now;
+            // The setting decides, counted from the violation. A legacy node's
+            // own ban is shorter and stays so.
+            $deadline = min($now, $start) + $duration;
+            if ($until > 0 && $reportedDuration === null) {
+                $deadline = min($now + $duration, $until);
+            }
+            $deadline = (int) Redis::eval(self::START_BAN, 1, self::KEY, $id, $deadline, $now, $start);
             if ($deadline > 0) {
                 $newBans[$id] = $deadline;
                 BestEffortLog::write('warning', '[DeviceBan] Device ban started', [

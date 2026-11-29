@@ -75,19 +75,55 @@ function XboardUsageContent({ data, metric, loading, error, retry }) {
   );
 }
 
+// The end of the user's device-limit ban while it is active, in Unix seconds.
+// The list is not polled, so the badge removes itself when the ban ends.
+function XboardDeviceBan({ until }) {
+  const { t } = jy('user');
+  const [ended, setEnded] = H.useState(0);
+  const remaining = until ? until * 1000 - Date.now() : 0;
+  H.useEffect(() => {
+    if (remaining <= 0) return undefined;
+    const timer = setTimeout(() => setEnded(until), remaining);
+    return () => clearTimeout(timer);
+  }, [until]);
+  if (remaining <= 0 || ended === until) return null;
+  const end = new Date(until * 1000);
+  const sameDay = end.toDateString() === new Date().toDateString();
+  return H.createElement(nKt, {
+    variant: 'destructive',
+    className: 'whitespace-nowrap px-1.5 py-0 text-[10px] font-normal',
+    title: t('deviceBan.hint', { time: SS(until) }),
+  }, t('deviceBan.until', { time: _S(end, sameDay ? 'HH:mm' : 'MM-dd HH:mm') }));
+}
+
+function XboardDeviceBanMinutes({ field, t }) {
+  const h = H.createElement;
+  const label = (key) => t('server.device_ban_minutes.' + key);
+  return h(Gy, null,
+    h(Zy, { className: 'text-base' }, label('title')),
+    h(Yy, null, h(u8e, {
+      ...field, type: 'number', min: 1, max: 1440, step: 1, placeholder: label('placeholder'), value: field.value ?? '',
+      onChange: (event) => field.onChange(event.target.value ? Number(event.target.value) : null),
+    })),
+    h(Xy, null, label('description')),
+    h(Qy)
+  );
+}
+
 function XboardUserDevices({ user, t }) {
   const h = H.createElement;
   const limit = user.device_limit;
   const count = user.online_count || 0;
   return h(Zot, { delayDuration: 100 },
     h(Yot, null,
-      h(Xot, { asChild: true }, h('div', { className: 'flex items-center gap-1.5' },
+      h(Xot, { asChild: true }, h('div', { className: 'flex flex-wrap items-center gap-1.5' },
         h(XboardOnlineIPs, { user }, h(nKt, {
           variant: 'outline',
           className: Im('min-w-[4rem] justify-center', limit !== null && count >= limit
             ? 'border-destructive/50 bg-destructive/10 text-destructive'
             : 'border-primary/40 bg-primary/5 text-primary/90'),
-        }, count + ' / ' + (limit === null ? '∞' : limit))))),
+        }, count + ' / ' + (limit === null ? '∞' : limit))),
+        h(XboardDeviceBan, { until: user.device_ban_until }))),
       h(Qot, { side: 'bottom' }, h('p', { className: 'text-sm' },
         limit === null ? t('columns.device_limit.unlimited') : t('columns.device_limit.limited', { count: limit })))
     )

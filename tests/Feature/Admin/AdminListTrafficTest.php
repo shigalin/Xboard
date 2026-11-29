@@ -140,6 +140,49 @@ class AdminListTrafficTest extends TestCase
         }
     }
 
+    public function test_user_list_shows_until_when_a_user_is_banned(): void
+    {
+        Sanctum::actingAs($this->createUser(true));
+        [$active, $ended, $none, $other] = [$this->createUser(), $this->createUser(), $this->createUser(), $this->createUser()];
+        $now = (int) floor(microtime(true) * 1000);
+        Redis::zadd('device:bans', $now + 60001, $active->id);
+        Redis::zadd('device:bans', $now - 1, $ended->id);
+        // Dropping a user from one legacy node is not a ban of the account.
+        Redis::zadd('device:handoff:disconnect:1', $now + 60000, $none->id);
+        Redis::zadd('device:bans', $now + 60000, 999999);
+        $until = fn (string $path = 'user/fetch?pageSize=50') => collect($this->getJson($this->endpoint($path))->assertOk()->json('data'))
+            ->pluck('device_ban_until', 'id');
+
+        $listed = $until();
+        // Rounded up: the ban has not ended while the list still shows it.
+        $this->assertSame((int) ceil(($now + 60001) / 1000), $listed[$active->id]);
+        $this->assertSame([null, null, null], [$listed[$ended->id], $listed[$none->id], $listed[$other->id]]);
+        $this->assertArrayNotHasKey(999999, $listed);
+
+        // The list is shown without the status if it cannot be read.
+        Redis::del('device:bans');
+        Redis::set('device:bans', 'not a sorted set');
+        $this->assertNull($until()[$active->id]);
+    }
+
+    public function test_ban_duration_setting_is_validated_saved_and_returned(): void
+    {
+        Sanctum::actingAs($this->createUser(true));
+        $saved = fn () => $this->getJson($this->endpoint('config/fetch?key=server'))->assertOk()->json('data.server.device_ban_minutes');
+        $this->assertSame(5, $saved());
+        foreach ([1, 30, 1440] as $minutes) {
+            $this->postJson($this->endpoint('config/save'), ['device_ban_minutes' => $minutes])->assertOk();
+            $this->assertSame($minutes, $saved());
+        }
+        foreach ([0, 1441, -1, 1.5, 'x', [5]] as $minutes) {
+            $this->postJson($this->endpoint('config/save'), ['device_ban_minutes' => $minutes])->assertStatus(422);
+        }
+        $this->assertSame(1440, $saved());
+        // Clearing the field restores the default.
+        $this->postJson($this->endpoint('config/save'), ['device_ban_minutes' => null])->assertOk();
+        $this->assertSame(5, $saved());
+    }
+
     public function test_user_list_counts_nodes_with_recorded_cycle_traffic(): void
     {
         Sanctum::actingAs($this->createUser(true));

@@ -124,6 +124,17 @@
       "unreported": "未上报",
       "unreportedHint": "节点的状态上报里没有版本，通常是程序较旧",
       "unknownHint": "面板最近没有收到该节点的状态"
+    },
+    "deviceBan": {
+      "user": {
+        "until": "封禁至 {{time}}",
+        "hint": "设备数超限，连接被拒绝，{{time}} 自动解封"
+      },
+      "setting": {
+        "title": "设备超限封禁时长（分钟）",
+        "description": "设备数超限后封禁多久，1–1440 分钟，默认 5。节点在一分钟内获取，对新的封禁生效；不支持的旧节点自行封禁时仍为 3 分钟。",
+        "placeholder": "请输入封禁时长"
+      }
     }
   },
   "en-US": {
@@ -251,6 +262,17 @@
       "unreported": "Not reported",
       "unreportedHint": "This node's status report has no version, usually because its build is older",
       "unknownHint": "The panel has no recent status from this node"
+    },
+    "deviceBan": {
+      "user": {
+        "until": "Banned until {{time}}",
+        "hint": "Over the device limit. Connections are refused until {{time}}"
+      },
+      "setting": {
+        "title": "Device limit ban (minutes)",
+        "description": "How long an account over its device limit is banned, 1–1440 minutes, 5 by default. Nodes receive it within a minute and it applies to new bans. Older nodes without support still ban for 3 minutes on their own.",
+        "placeholder": "Enter the ban duration"
+      }
     }
   },
   "ru-RU": {
@@ -378,6 +400,17 @@
       "unreported": "Не сообщается",
       "unreportedHint": "Отчёт узла о состоянии не содержит версию, обычно из-за старой сборки",
       "unknownHint": "Панель давно не получала состояние этого узла"
+    },
+    "deviceBan": {
+      "user": {
+        "until": "Блокировка до {{time}}",
+        "hint": "Превышен лимит устройств. Подключения отклоняются до {{time}}"
+      },
+      "setting": {
+        "title": "Блокировка за превышение лимита устройств (мин)",
+        "description": "Длительность блокировки аккаунта, 1–1440 минут, по умолчанию 5. Узлы получают значение в течение минуты, оно действует для новых блокировок. Старые узлы без поддержки по-прежнему блокируют сами на 3 минуты.",
+        "placeholder": "Введите длительность"
+      }
     }
   }
 }

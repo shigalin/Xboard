@@ -226,6 +226,99 @@ class DeviceBanTest extends TestCase
             ->assertOk()->assertJsonPath("users.{$user->id}", ['198.51.100.2']);
     }
 
+    public function test_ban_duration_setting_falls_back_to_five_minutes_when_invalid(): void
+    {
+        $node = $this->makeServer(1);
+        $delivered = function (string $method) use ($node): int {
+            $response = $method === 'GET'
+                ? $this->getJson('/api/v2/server/device-bans?' . http_build_query($this->auth($node)))
+                : $this->postJson('/api/v2/server/device-bans', $this->auth($node) + ['device_bans' => [999 => now()->getTimestampMs()]]);
+            return $response->assertOk()->json('device_ban_duration_ms');
+        };
+        $this->assertSame([300000, 300000], [$delivered('GET'), $delivered('POST')]);
+        foreach ([
+            [1, 1], ['10', 10], [1440, 1440], [0, 5], [1441, 5], [-1, 5], ['', 5], [null, 5], ['x', 5], ['5.5', 5], [[], 5], [['10'], 5], [['a' => 10], 5],
+        ] as [$stored, $minutes]) {
+            admin_setting(['device_ban_minutes' => $stored]);
+            $this->assertSame([$minutes * 60000, $minutes * 60000], [$delivered('GET'), $delivered('POST')], json_encode($stored));
+        }
+    }
+
+    public function test_ban_duration_setting_applies_to_bans_from_the_panel_and_from_nodes(): void
+    {
+        $now = fn () => (int) floor(microtime(true) * 1000);
+        foreach ([1, 30] as $minutes) {
+            admin_setting(['device_ban_minutes' => $minutes]);
+            $duration = $minutes * 60000;
+            // The setting in force when the node banned can be older than the panel's.
+            foreach ([
+                'panel' => [null, null, $duration], 'same' => [$duration, 0, $duration], 'node was shorter' => [20000, 0, $duration],
+                'node was longer' => [7200000, 0, $duration], 'reported late' => [300000, 10000, $duration - 10000],
+                'clock ahead' => [300000, -90000, $duration],
+                'legacy' => [null, 0, min($duration, 180000)], 'legacy, reported late' => [null, 10000, min($duration, 170000)],
+            ] as $case => [$reported, $age, $expected]) {
+                $user = $this->makeUser("duration-{$minutes}-" . crc32($case) . '@example.com');
+                $node = $this->makeServer(1);
+                $before = $now();
+                if ($case === 'panel') {
+                    app(DeviceBanService::class)->banConfirmedDevices($user->id, $node->id, 1, ['192.0.2.1', '192.0.2.2']);
+                } else {
+                    $this->postJson('/api/v2/server/device-bans', $this->auth($node) + [
+                        'device_bans' => [$user->id => $before - $age + ($reported ?? 180000)],
+                    ] + ($reported === null ? [] : ['device_ban_duration_ms' => $reported]))->assertOk();
+                }
+                $until = (int) app(DeviceBanService::class)->activeDeadline($user->id);
+                $this->assertEqualsWithDelta($before + $expected, $until, $now() - $before + 1, "{$minutes} minutes, {$case}");
+            }
+        }
+    }
+
+    public function test_ban_report_older_than_the_last_ban_is_not_a_new_violation(): void
+    {
+        admin_setting(['device_ban_minutes' => 1]);
+        $node = $this->makeServer(1);
+        $now = (int) floor(microtime(true) * 1000);
+        foreach ([['before', 1001, false], ['after', 999, true]] as [$case, $age, $banned]) {
+            foreach ([300000, null] as $duration) {
+                $user = $this->makeUser("{$case}-" . (int) $duration . '@example.com');
+                Redis::zadd('device:bans', $now - 1000, $user->id);
+                $this->postJson('/api/v2/server/device-bans', $this->auth($node) + [
+                    'device_bans' => [$user->id => $now - $age + ($duration ?? 180000)],
+                ] + ($duration ? ['device_ban_duration_ms' => $duration] : []))->assertOk();
+                $this->assertSame($banned, app(DeviceBanService::class)->activeDeadline($user->id) !== null, "{$case} {$duration}");
+            }
+        }
+        // A violation that the panel sees itself is always a new one.
+        $user = $this->makeUser('panel-again@example.com');
+        Redis::zadd('device:bans', $now - 1000, $user->id);
+        app(DeviceBanService::class)->banConfirmedDevices($user->id, $node->id, 1, ['192.0.2.1', '192.0.2.2']);
+        $this->assertNotNull(app(DeviceBanService::class)->activeDeadline($user->id));
+    }
+
+    public function test_shorter_ban_setting_keeps_longer_bans_stored(): void
+    {
+        [$long, $short] = [$this->makeUser('long@example.com'), $this->makeUser('short@example.com')];
+        $node = $this->makeServer(1);
+        $bans = app(DeviceBanService::class);
+        admin_setting(['device_ban_minutes' => 1440]);
+        $bans->banConfirmedDevices($long->id, $node->id, 1, ['192.0.2.1', '192.0.2.2']);
+        admin_setting(['device_ban_minutes' => 1]);
+        $bans->banConfirmedDevices($short->id, $node->id, 1, ['192.0.2.1', '192.0.2.2']);
+        // Expired deadlines are kept five minutes longer than the last ban.
+        $this->assertEqualsWithDelta(86400000 + 300000, Redis::pttl('device:bans'), 5000);
+        $this->assertGreaterThan(80000000, $bans->activeDeadline($long->id) - (int) floor(microtime(true) * 1000));
+    }
+
+    public function test_ban_report_duration_must_be_plausible(): void
+    {
+        $node = $this->makeServer(1);
+        foreach ([[999, 422], [1000, 200], [86400000, 200], [86400001, 422], ['x', 422], [-1, 422], [null, 422]] as [$duration, $status]) {
+            $this->postJson('/api/v2/server/device-bans', $this->auth($node) + [
+                'device_bans' => [1 => now()->getTimestampMs()], 'device_ban_duration_ms' => $duration,
+            ])->assertStatus($status);
+        }
+    }
+
     public function test_handoff_waits_two_seconds_then_grants_only_one_extra_ip(): void
     {
         $user = $this->makeUser();
@@ -1157,6 +1250,72 @@ class DeviceBanTest extends TestCase
                 'id' => $id, 'user_id' => $user->id, 'sequence' => 2, 'ips' => ['192.0.2.1'], 'active' => [], 'live' => $live,
             ]]])->assertStatus(422);
         }
+    }
+
+    public function test_handoff_malformed_answer_does_not_lose_the_others(): void
+    {
+        [$user, $a, $b] = $this->startHandoff('batch');
+        $other = $this->makeUser('batch-other@example.com');
+        foreach ([[$a, '192.0.2'], [$b, '198.51.100']] as [$node, $network]) {
+            $this->postJson('/api/v2/server/report', $this->auth($node) + [
+                'alive' => [$user->id => ["{$network}." . ($node === $a ? 1 : 2)], $other->id => ["{$network}.7"]],
+                'device_sequence' => 50, 'device_full_snapshot' => true,
+            ])->assertOk();
+        }
+        $answer = fn (User $of, int $sequence, array $change = []) => $change + [
+            'id' => $this->handoffState($of)['id'], 'user_id' => $of->id, 'sequence' => $sequence, 'ips' => [], 'active' => [], 'live' => [],
+        ];
+        $send = fn (array ...$answers) => $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['answers' => $answers]);
+        $seen = fn (User $of) => $this->handoffState($of)['answers'][$a->id]['at'] ?? null;
+        $ips = fn (int $count) => array_map(fn ($i) => '10.' . intdiv($i, 65536) . '.' . (intdiv($i, 256) % 256) . '.' . ($i % 256), range(0, $count - 1));
+        $sequence = 1000;
+        foreach ([
+            ['ips' => $ips(4097)], ['ips' => ['x']], ['ips' => null], ['live' => ['x']], ['live' => $ips(4097)], ['active' => ['192.0.2.1']],
+            ['active' => [['ip' => '192.0.2.1']]], ['id' => 'x'], ['id' => ['x']], ['user_id' => 0], ['user_id' => 'x'], ['sequence' => 0], ['sequence' => 'x'],
+        ] as $index => $malformed) {
+            foreach ([false, true] as $first) {
+                $this->travel(1)->seconds();
+                $bad = $answer($user, ++$sequence, $malformed);
+                $good = $answer($other, $sequence, ['ips' => ['192.0.2.7']]);
+                $send(...($first ? [$bad, $good] : [$good, $bad]))->assertOk();
+                $this->assertSame(now()->getTimestampMs(), $seen($other), "case {$index}");
+                $this->assertNotSame(now()->getTimestampMs(), $seen($user), "case {$index}");
+            }
+        }
+        // A whole request that makes no sense is still rejected.
+        $send($answer($user, ++$sequence, ['ips' => 'x']))->assertStatus(422);
+        $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['answers' => ['x', null, 1]])->assertStatus(422);
+        foreach ([[], 'x', null, array_fill(0, 129, $answer($other, ++$sequence))] as $answers) {
+            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['answers' => $answers])->assertStatus(422);
+        }
+        // An element that is not an object is left out as well.
+        $this->travel(1)->seconds();
+        $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + [
+            'answers' => ['x', $answer($other, ++$sequence, ['ips' => ['192.0.2.7']])],
+        ])->assertOk();
+        $this->assertSame(now()->getTimestampMs(), $seen($other));
+    }
+
+    public function test_handoff_supports_accounts_with_many_ips(): void
+    {
+        $user = $this->makeUser();
+        $user->update(['device_limit' => 5000]);
+        [$a, $b] = [$this->makeServer(1), $this->makeServer(1)];
+        $this->enableHandoff($a, $b);
+        $this->freezeTime();
+        $ips = fn (int $count, int $net) => array_map(fn ($i) => "10.{$net}." . intdiv($i, 256) . '.' . ($i % 256), range(0, $count - 1));
+        $this->reportHandoffIPs($a, $user, $ips(4096, 1), 1);
+        $this->admitHandoff($b, $user, '10.9.9.9', $ips(4096, 2))->assertJsonPath('decision', 'deny');
+        $this->postJson('/api/v2/server/device-handoff', $this->auth($b) + [
+            'user_id' => $user->id, 'ip' => '10.9.9.9', 'local_ips' => $ips(4097, 2),
+        ])->assertStatus(422);
+
+        $user->update(['device_limit' => 300]);
+        $this->reportHandoffIPs($b, $user, $ips(300, 3), 1);
+        $this->reportHandoffIPs($a, $user, $ips(300, 4), 2);
+        $live = $ips(300, 4);
+        $this->checkHandoff($user, 95, [[$a, $live, array_fill_keys($live, 0), $live], [$b, $ips(300, 3), [], $ips(300, 3)]]);
+        $this->assertIsInt(app(DeviceBanService::class)->activeDeadline($user->id));
     }
 
     public function test_handoff_new_candidate_restarts_the_evidence(): void

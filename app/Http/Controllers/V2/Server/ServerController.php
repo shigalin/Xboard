@@ -8,13 +8,20 @@ use App\Services\DeviceBanService;
 use App\Services\DeviceHandoffService;
 use App\Services\DeviceStateService;
 use App\Services\ServerService;
+use App\Support\BestEffortLog;
 use App\WebSocket\NodeWorker;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 class ServerController extends Controller
 {
+    // An account's IPs on one node. Both address families count towards the
+    // same device limit, and a lowered limit leaves existing connections open.
+    private const MAX_IPS = 4096;
+
     public function deviceHandoff(Request $request, DeviceHandoffService $handoff): JsonResponse
     {
         $node = $request->attributes->get('node_info');
@@ -25,20 +32,8 @@ class ServerController extends Controller
             return response()->json(['checks' => $handoff->checks($node->id)]);
         }
         if ($request->exists('answers')) {
-            $data = $request->validate([
-                'answers' => 'required|array|max:128',
-                'answers.*.user_id' => 'required|integer|min:1',
-                'answers.*.id' => 'required|uuid',
-                'answers.*.sequence' => 'required|integer|min:1',
-                'answers.*.ips' => 'present|array|max:256',
-                'answers.*.ips.*' => 'required|ip',
-                'answers.*.active' => 'present|array|max:256',
-                'answers.*.active.*.ip' => 'required|ip',
-                'answers.*.active.*.idle_ms' => 'required|integer|min:0',
-                'answers.*.live' => 'present|array|max:256',
-                'answers.*.live.*' => 'required|ip',
-            ]);
-            if (!$handoff->answers($node, $data['answers'])) {
+            $answers = self::validAnswers($request->validate(['answers' => 'required|array|max:128'])['answers']);
+            if (!$handoff->answers($node, $answers)) {
                 return response()->json(['message' => 'Some device checks are busy'], 503);
             }
             return response()->json(['checks' => $handoff->checks($node->id)]);
@@ -46,10 +41,46 @@ class ServerController extends Controller
         $data = $request->validate([
             'user_id' => 'required|integer|min:1',
             'ip' => 'required|ip',
-            'local_ips' => 'present|array|max:256',
+            'local_ips' => 'present|array|max:' . self::MAX_IPS,
             'local_ips.*' => 'required|ip',
         ]);
         return response()->json($handoff->admit($node, $data['user_id'], $data['ip'], $data['local_ips']));
+    }
+
+    /**
+     * Each answer is about another user, so a malformed one is left out on its
+     * own. A request without any valid answer is rejected.
+     */
+    private static function validAnswers(array $answers): array
+    {
+        $valid = [];
+        $errors = null;
+        foreach ($answers as $answer) {
+            $validator = Validator::make(is_array($answer) ? $answer : [], [
+                'user_id' => 'required|integer|min:1',
+                'id' => 'required|uuid',
+                'sequence' => 'required|integer|min:1',
+                'ips' => 'present|array|max:' . self::MAX_IPS,
+                'ips.*' => 'required|ip',
+                'active' => 'present|array|max:' . self::MAX_IPS,
+                'active.*.ip' => 'required|ip',
+                'active.*.idle_ms' => 'required|integer|min:0',
+                'live' => 'present|array|max:' . self::MAX_IPS,
+                'live.*' => 'required|ip',
+            ]);
+            if ($validator->fails()) {
+                $errors = $validator;
+            } else {
+                $valid[] = $validator->validated();
+            }
+        }
+        if ($valid === []) {
+            throw new ValidationException($errors);
+        }
+        if ($errors !== null) {
+            BestEffortLog::write('warning', 'Ignored malformed device checks', ['count' => count($answers) - count($valid)]);
+        }
+        return $valid;
     }
 
     public function deviceBans(Request $request, DeviceBanService $bans): JsonResponse
@@ -62,12 +93,15 @@ class ServerController extends Controller
             $data = $request->validate([
                 'device_bans' => 'required|array',
                 'device_bans.*' => 'required|integer|min:1',
-                'device_ban_duration_ms' => 'sometimes|integer|in:180000,300000',
+                'device_ban_duration_ms' => 'sometimes|integer|between:1000,86400000',
             ]);
-            $bans->reportBans($node, $data['device_bans'], (int) ($data['device_ban_duration_ms'] ?? DeviceBanService::LEGACY_DURATION_MS));
+            $bans->reportBans($node, $data['device_bans'], isset($data['device_ban_duration_ms']) ? (int) $data['device_ban_duration_ms'] : null);
         }
 
-        return response()->json(['device_bans' => (object) $bans->activeBans($node)]);
+        return response()->json([
+            'device_bans' => (object) $bans->activeBans($node),
+            'device_ban_duration_ms' => DeviceBanService::durationMs(),
+        ]);
     }
 
     /**

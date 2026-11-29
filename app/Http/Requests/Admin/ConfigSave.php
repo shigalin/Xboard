@@ -51,6 +51,7 @@ class ConfigSave extends FormRequest
         'server_pull_interval' => 'integer',
         'server_push_interval' => 'integer',
         'device_limit_mode' => 'integer',
+        'device_ban_minutes' => 'nullable|integer|between:1,1440',
         'server_ws_enable' => 'boolean',
         'server_ws_url' => 'nullable|url',
         // frontend
@@ -130,6 +131,7 @@ class ConfigSave extends FormRequest
             'app_url.url' => '站点URL格式不正确，必须携带http(s)://',
             'subscribe_url.url' => '订阅URL格式不正确，必须携带http(s)://',
             'server_token.min' => '通讯密钥长度必须大于16位',
+            'device_ban_minutes.*' => '设备超限封禁时长必须是 1-1440 的整数（分钟）',
             'tos_url.url' => '服务条款URL格式不正确，必须携带http(s)://',
             'telegram_webhook_url.url' => 'Telegram Webhook地址格式不正确，必须携带http(s)://',
             'telegram_discuss_link.url' => 'Telegram群组地址必须为URL格式，必须携带http(s)://',

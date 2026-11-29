@@ -155,6 +155,17 @@ try {
         'NGt({data:_||[],columns:Z5t(w,e,b),',
         'NGt({data:_||[],columns:Z5t(w,e,b),getRowId:e=>String(e.id),');
 
+    // How long a device-limit ban lasts, sent to nodes with the bans.
+    foreach ([
+        ['device_limit_mode:yy().nullable(),server_ws_enable:uy()', 'device_limit_mode:yy().nullable(),device_ban_minutes:yy().nullable(),server_ws_enable:uy()'],
+        ['device_limit_mode:0,server_ws_enable:!1', 'device_limit_mode:0,device_ban_minutes:5,server_ws_enable:!1'],
+        ['Q.jsx($y,{control:r.control,name:"server_ws_enable"',
+            'Q.jsx($y,{control:r.control,name:"device_ban_minutes",render:({field:t})=>Q.jsx(XboardDeviceBanMinutes,{field:t,t:e})}),'
+            . 'Q.jsx($y,{control:r.control,name:"server_ws_enable"'],
+    ] as [$before, $after]) {
+        $bundle = replaceAdminFragment($bundle, $before, $after);
+    }
+
     // Hysteria2 gecko obfs and the Snell node type; the form lives in
     // usage-components.js. Function declarations there are hoisted, so the
     // protocol registry can call them while the bundle is still evaluating.
@@ -182,6 +193,8 @@ try {
         . "  resources.user.onlineIPs = additions.onlineIPs;\n"
         . "  resources.user.nodeTraffic = additions.nodeTraffic;\n"
         . "  resources.user.copyExpiry = additions.copyExpiry;\n"
+        . "  resources.user.deviceBan = additions.deviceBan.user;\n"
+        . "  resources.settings.server.device_ban_minutes = additions.deviceBan.setting;\n"
         . "  resources.server.onlineUsers = additions.onlineUsers;\n"
         . "  resources.server.columns.todayTraffic = additions.todayTraffic;\n"
         . "  resources.server.columns.nodeVersion = additions.nodeVersion;\n"

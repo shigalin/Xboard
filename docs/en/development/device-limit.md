@@ -241,7 +241,10 @@ Nothing is known about the client, and `live` omits the IP, when:
   connection is the relay's, under another address;
 - the transport is not plain TCP (WebSocket, gRPC, HTTPUpgrade, XHTTP), because it can
   run through a CDN;
-- the protocol or the flow uses UDP (Hysteria, TUIC, native Shadowsocks or Snell UDP);
+- the protocol or the flow uses UDP (Hysteria, TUIC, native Shadowsocks, Snell or SOCKS
+  UDP). Only UDP carried by VMess, VLESS, Trojan and AnyTLS, or by Xray over TCP, is
+  tied to its TCP connection. Naive is left out because it serves HTTP/2 and HTTP/3
+  together;
 - an XUDP flow outlives the connection that carried it, or the node cannot read socket
   diagnostics.
 
@@ -262,7 +265,8 @@ stops reporting, its IP ages out 300 seconds after the last observation.
 
 Answers for one user are serialized by a lock. The panel retries contended answers
 for up to one second per request and then returns 503, and the node answers again
-at its next check. A report that cannot take the lock is checked again on the next
+at its next check. Answers are validated one by one: a malformed one, or one with more
+than 4,096 IPs, is left out without losing the other users' answers. A report that cannot take the lock is checked again on the next
 report.
 
 Nodes with and without the protocol can serve the same account. A move to a handoff
@@ -323,10 +327,24 @@ for each new ban. An active ban produces no additional start entry. The panel
 continues processing bans and sending them to connected nodes if its Laravel log
 channel fails, including when WebSocket debug logging is enabled.
 
-A ban from the panel's combined count lasts five minutes. For a node-reported
-ban, the panel uses the earlier of the reported deadline and five minutes from
-its own current time. Legacy nodes still propose their three-minute deadlines
-during a rolling upgrade.
+A ban lasts as long as the panel setting `device_ban_minutes` (1 to 1440 minutes, 5
+by default; any other stored value means the default). Admins change it in the node
+settings. Changes apply to new bans. The `device-bans` response sends it to nodes as
+`device_ban_duration_ms`; they read it at startup and every minute, and use it for the
+bans they start themselves. Without a value, for example before the first response, a
+node uses 5 minutes.
+
+A node reports its ban with the end and the duration it used. The panel counts its own
+setting from the violation, so a node that has not yet received a change still results
+in the right ban. While the panel cannot be reached, a node keeps reporting a ban for
+24 hours, the longest setting, even after its own has ended, because the setting may
+have become longer. If the panel does not turn a report into an active ban, the node's
+own ban ends by the panel's current setting, and after five minutes at the latest. Legacy nodes send no duration: their own bans last three minutes, and
+the panel keeps the earlier of that and its setting.
+
+The user list in the admin shows the end of an active ban (`device_ban_until` in
+`user/fetch`, Unix seconds or null) next to the device count until it passes. Dropping a
+user from a single legacy node is not a ban and is not shown.
 
 | Field | Meaning |
 | --- | --- |

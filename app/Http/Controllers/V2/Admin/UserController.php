@@ -10,6 +10,7 @@ use App\Jobs\SendEmailJob;
 use App\Models\Plan;
 use App\Models\User;
 use App\Models\UserServerTraffic;
+use App\Services\DeviceBanService;
 use App\Services\AuthService;
 use App\Services\DeviceStateService;
 use App\Services\NodeSyncService;
@@ -263,11 +264,13 @@ class UserController extends Controller
             return [$users, $traffic];
         });
 
-        $users->getCollection()->transform(function ($user) use ($traffic): array {
+        $bans = app(DeviceBanService::class)->activeUntil();
+        $users->getCollection()->transform(function ($user) use ($traffic, $bans): array {
             $usage = $traffic->get($user->id);
             $user->setAttribute('used_node_count', (int) ($usage?->used_node_count ?? 0));
             $user->setAttribute('today_traffic', ($usage?->today_traffic ?? 0) + 0);
             $user->setAttribute('today_node_count', (int) ($usage?->today_node_count ?? 0));
+            $user->setAttribute('device_ban_until', $bans[$user->id] ?? null);
             return self::transformUserData($user);
         });
 
