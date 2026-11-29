@@ -175,7 +175,8 @@ return [
 
 Nodes and the panel negotiate device handoff support during the handshake. A node in
 machine mode also starts if its handshake fails. It then runs without handoff and
-repeats the handshake after 5 seconds, doubling the delay up to a minute.
+repeats the handshake after 5 seconds, doubling the delay up to a minute. Connections
+opened before it succeeds are reviewed like the others afterwards.
 When the local IP count fits the limit but a panel snapshot contains a conflicting
 IP, the incoming node requests a handoff. The panel allows at most one additional
 IP per account two seconds after the request if the conflict is still unresolved.
@@ -225,7 +226,9 @@ Independent node sequences protect each user's live set from late periodic repor
 The response lists all of the node's users under review, ordered by ID. A node answers
 in that order, at most 128 users per request, and reads each user's connections when it
 builds that user's request. Nodes that share users therefore answer about the same one
-at about the same time. A failed request does not hold back the ones after it.
+at about the same time. A failed request does not hold back the ones after it. The panel
+drops answers that a device report with a later sequence overtook, so a node repeats a
+request, once, if one of its reports took a sequence meanwhile.
 `next_ms` counts from the response, however long the answers take. The `checks` in the
 response to answers are always empty.
 
