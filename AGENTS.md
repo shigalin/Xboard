@@ -72,7 +72,11 @@ coverage for gaps that matter. Report any material behavior you could not verify
 11. **Time and order between processes.** Date evidence by when it was observed, on one clock, rather
     than by when it arrived. For each threshold, test just before and after it, with the message on
     time, late, reordered, repeated and lost. Where the receiver can drop a message and still report
-    success, the sender needs its own way to notice. Two periodic tasks with the same period can
+    success, the sender needs its own way to notice. A decision from several samples is made from the
+    set, so that every order of arrival gives the same result: test all permutations, with samples that
+    differ. Evidence counts under the conditions it was gathered under (limit, pairing); start over when
+    they change. A time converted between clocks carries an error; compare the worst case. Once such
+    rules have several conditions, write them down directly in a test and compare random cases. Two periodic tasks with the same period can
     collide every time. Derive each timeout from the measured worst case of what it waits for, and
     record that source next to the number.
 12. **Long-lived processes.** `ws-server` and the Octane workers keep state between messages;
@@ -83,7 +87,8 @@ coverage for gaps that matter. Report any material behavior you could not verify
 13. **Caps and batches.** For every cap, test the cap, one more and several times it, and say what
     happens to the rest. If several nodes work on overlapping lists, give them different lists: a
     shared item must not depend on its position or on the time the items before it take. After
-    simplifying a query, count its reads again.
+    simplifying a query, count its reads again. After making something asynchronous, look for the load
+    that waiting used to limit, and compare CPU and refusals with the version before under the same load.
 14. **State that can be entered can be left.** For each new flag, cache or mode, cover what already
     existed when it was entered (open connections, stored rows, queued reports) and every way out of
     it, including an answer that shows it was entered by mistake. A missing record (expired,
@@ -92,7 +97,8 @@ coverage for gaps that matter. Report any material behavior you could not verify
     the defect and passes on a healthy case. An assertion that something did not happen needs a
     control showing that the test would have noticed it, and that its setup reached the code. Run
     the full suite when a signature or shared helper changes. Start mutation checks from a green run, and
-    read a compile error as neither caught nor survived. Call a failure pre-existing only after it
+    read a compile error, or a mutation that no longer matches the code, as neither caught nor survived.
+    List the skipped tests of every run: a skipped test is one that did not run. Call a failure pre-existing only after it
     fails the same way on a clean HEAD in a writable checkout: a read-only mount alone fails the
     email migration tests. For an intermittent failure, repeat both versions under the same load.
 
@@ -102,7 +108,8 @@ coverage for gaps that matter. Report any material behavior you could not verify
   as well. Cover the mixed setups that exist: node versions, both kernels, plain TCP, CDN or UDP.
 - Give every container a fixed IP, because a freed one is reused at once, and every scenario its own
   account. Wait at least 75 seconds after killing a client, or its half-open connection still counts.
-- Give runs that can overlap their own container names and their own new directories.
+- Give runs that can overlap their own container names and their own new directories, and remove all
+  containers of a run before the next: a name conflict makes the whole run invalid.
 - When a result is unexpected, find its cause before explaining it. It has been the setup several
   times, and a defect several times.
 
