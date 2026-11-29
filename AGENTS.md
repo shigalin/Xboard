@@ -75,7 +75,7 @@ coverage for gaps that matter. Report any material behavior you could not verify
     success, the sender needs its own way to notice. A decision from several samples is made from the
     set, so that every order of arrival gives the same result: test all permutations, with samples that
     differ. Evidence counts under the conditions it was gathered under (limit, pairing); start over when
-    they change. A time converted between clocks carries an error; compare the worst case. Once such
+    they change, in every form in which it is kept. A time converted between clocks carries an error; compare the worst case. Once such
     rules have several conditions, write them down directly in a test and compare random cases. Two periodic tasks with the same period can
     collide every time. Derive each timeout from the measured worst case of what it waits for, and
     record that source next to the number.
@@ -87,7 +87,8 @@ coverage for gaps that matter. Report any material behavior you could not verify
 13. **Caps and batches.** For every cap, test the cap, one more and several times it, and say what
     happens to the rest. If several nodes work on overlapping lists, give them different lists: a
     shared item must not depend on its position or on the time the items before it take. After
-    simplifying a query, count its reads again. After making something asynchronous, look for the load
+    simplifying a query, count its reads again. Bound anything that multiplies over nodes, IPs or
+    samples, and measure it at large limits. After making something asynchronous, look for the load
     that waiting used to limit, and compare CPU and refusals with the version before under the same load.
 14. **State that can be entered can be left.** For each new flag, cache or mode, cover what already
     existed when it was entered (open connections, stored rows, queued reports) and every way out of
