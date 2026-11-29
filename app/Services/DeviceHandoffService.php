@@ -22,15 +22,19 @@ class DeviceHandoffService
     // of its own: an earlier network has closed by then (30 seconds on Android),
     // and a client that is gone has been noticed (45 seconds on the node).
     private const CONNECTED_MS = 90000;
-    // Where a node cannot tell whether a client is connected, sharing is
-    // confirmed by uplink from too many devices within this time, found twice
-    // with new uplink in between. Nodes check at the same instants, this far
-    // apart, and answers sampled this close together are read as one check.
+    // Nodes check at the same instants: the first one this long after the settle
+    // time, then at this interval. The samples of a check are those certainly
+    // taken within the evidence time, which starts slightly before the instant
+    // because a timer can fire early. Where a node cannot tell whether a client
+    // is connected, sharing is confirmed by uplink from too many devices in two
+    // checks in a row. Uplink belongs to a check by its own time: after the end
+    // of the check before, up to the end of this one.
     private const WINDOW_MS = 30000;
     private const EVIDENCE_MS = 5000;
-    private const STRIKE_MIN_MS = 25000;
-    private const STRIKE_MAX_MS = 50000;
     private const TIMER_SLACK_MS = 500;
+    // An answer about a check that ended longer ago than this is too late. What
+    // arrived is kept until the next check can no longer be answered.
+    private const LATE_MS = 45000;
     // Earlier checks, which only clear IPs that are gone.
     private const EARLY_CHECKS_MS = [7000, 17000];
     // An extra slot without uplink, whose client is not known to be connected,
@@ -117,6 +121,8 @@ class DeviceHandoffService
                 $sources[$extra['node']] = [...($sources[$extra['node']] ?? []), ...self::slot($extra)];
                 if (self::companion($extra, $node->id, $ip, $sources, $reported)) {
                     $state['candidate']['also'] = $extra['also'] = $ip;
+                    // Earlier samples were of one address.
+                    $state = self::withoutEvidence($state, $now);
                     $count = self::count($sources);
                 }
             }
@@ -186,6 +192,7 @@ class DeviceHandoffService
             if (!$state || array_diff_key($sources, $state['sources']) !== []) {
                 $now = self::now();
                 $state ??= $this->newState($sources, $nodeId, $now);
+                $state['woken_at'] = $now;
                 if ($candidate = $this->candidate($state, $sources, $now)) {
                     $sources[$candidate['node']] ??= [];
                 }
@@ -215,11 +222,27 @@ class DeviceHandoffService
             foreach (array_combine($chunk, Redis::mget(array_map($this->key(...), $chunk))) as $id => $value) {
                 $state = self::decode($value);
                 if ($state && isset($state['sources'][$nodeId])) {
-                    $checks[] = ['id' => $state['id'], 'user_id' => $id, 'next_ms' => self::nextCheck($state, $now)];
+                    $checks[] = [
+                        'id' => $state['id'], 'user_id' => $id,
+                        'due' => self::due($state, $now), 'next_ms' => self::nextCheck($state, $now),
+                    ];
                 }
             }
         }
         return $checks;
+    }
+
+    /** Whether a check of this user is taking place, or nodes were just asked about the user. */
+    private static function due(array $state, int $now): bool
+    {
+        $begin = $now - $state['started_at'] + self::TIMER_SLACK_MS;
+        $first = self::SETTLE_MS + self::WINDOW_MS;
+        foreach (self::EARLY_CHECKS_MS as $at) {
+            if ($begin >= $at && $begin <= $at + self::EVIDENCE_MS) {
+                return true;
+            }
+        }
+        return $now - $state['woken_at'] <= self::EVIDENCE_MS || $begin >= $first && ($begin - $first) % self::WINDOW_MS <= self::EVIDENCE_MS;
     }
 
     /** Milliseconds until the instant at which every node checks this user next. */
@@ -241,9 +264,10 @@ class DeviceHandoffService
      * Process a node's answers, retrying the users whose lock is held. Returns
      * false if some are still unprocessed when the shared wait budget runs out.
      *
-     * @param int $sampled when the node read its connections, by the panel's clock
+     * @param int $sampled when the node read its connections, by the panel's clock, at the earliest
+     * @param int $error how much later it can have been
      */
-    public function answers(Server $node, array $answers, int $sampled): bool
+    public function answers(Server $node, array $answers, int $sampled, int $error): bool
     {
         $deadline = hrtime(true) + self::ANSWER_WAIT_MS * 1000000;
         $users = ServerService::getAvailableUsers($node, array_column($answers, 'user_id'))->keyBy('id');
@@ -252,7 +276,7 @@ class DeviceHandoffService
         }
         while (true) {
             $answers = array_filter($answers, fn (array $answer) => !$this->answer(
-                $node, $answer['user_id'], $answer['id'], $answer['sequence'], $sampled, $answer['ips'], $answer['active'], $answer['live'],
+                $node, $answer['user_id'], $answer['id'], $answer['sequence'], $sampled, $error, $answer['ips'], $answer['active'], $answer['live'],
                 (int) ($users->get($answer['user_id'])?->device_limit ?? 0)
             ));
             if ($answers === []) {
@@ -278,10 +302,10 @@ class DeviceHandoffService
     }
 
     /** Returns false only when another request holds the user's lock. */
-    private function answer(Server $node, int $userId, string $id, int $sequence, int $sampled, array $ips, array $active, array $live, int $limit): bool
+    private function answer(Server $node, int $userId, string $id, int $sequence, int $sampled, int $error, array $ips, array $active, array $live, int $limit): bool
     {
         $processed = false;
-        $this->locked($userId, function () use ($node, $userId, $id, $sequence, $sampled, $ips, $active, $live, $limit, &$processed) {
+        $this->locked($userId, function () use ($node, $userId, $id, $sequence, $sampled, $error, $ips, $active, $live, $limit, &$processed) {
             $processed = true;
             $state = $this->load($userId);
             if (!$state || $state['id'] !== $id || !isset($state['sources'][$node->id])) {
@@ -296,21 +320,26 @@ class DeviceHandoffService
                 return;
             }
 
-            // Commit this one user's live set through the regular sequence fence.
-            // In particular, an older in-flight full report cannot restore it.
-            $devices = app(DeviceStateService::class);
-            if (!$devices->applyDeviceProbe($node->id, $userId, $ips, $sequence)) {
-                return;
-            }
             $now = self::now();
             // What an answer shows is as old as its sample. It can arrive late.
             $seen = min($now, $sampled);
+            // Commit this one user's live set through the regular sequence fence.
+            // In particular, an older in-flight full report cannot restore it. If a
+            // newer report overtook the answer, its IPs stand, but what the sample
+            // showed about them is still true.
+            app(DeviceStateService::class)->applyDeviceProbe($node->id, $userId, $ips, $sequence, $now - $seen);
             $uplink = [];
             foreach ($active as $entry) {
                 $ip = DeviceStateService::normalizeIP($entry['ip']);
                 $uplink[$ip] = max($uplink[$ip] ?? 0, $seen - (int) $entry['idle_ms']);
             }
-            $state['answers'][$node->id] = ['at' => $seen, 'uplink' => $uplink, 'live' => $live];
+            $state['answered'][$node->id] = max($state['answered'][$node->id] ?? 0, $seen);
+            if (($state['limit'] ?? $limit) !== $limit) {
+                // What was seen under another limit does not show that this one is exceeded.
+                $state = self::withoutEvidence($state, $now);
+            }
+            $state['limit'] = $limit;
+            $state = self::record($state, $node->id, $seen, min($now, $seen + $error), $live, $uplink, $now);
             // A connected client is in use, whether or not it sends anything.
             foreach (array_fill_keys($live, $seen) + $uplink as $ip => $at) {
                 $state['active'][$ip] = max($state['active'][$ip] ?? 0, $at);
@@ -325,22 +354,11 @@ class DeviceHandoffService
             $state['settled'] = array_filter($state['settled'] ?? [], static fn ($at) => $at >= $now - self::ACTIVE_MS);
 
             $sources = $bans->getAdmissionSources($userId);
-            $proven = $this->proven($state, $sources, $seen);
-            $connected = $elapsed >= self::CONNECTED_MS ? $this->connected($state, $sources, $seen) : [];
-            $inUse = array_values(array_unique([...$connected, ...$proven]));
-            $since = $seen - $state['strike_at'];
-            if (DeviceStateService::countDevices($connected) > $limit
-                || (DeviceStateService::countDevices($inUse) > $limit && $since >= self::STRIKE_MIN_MS && $since <= self::STRIKE_MAX_MS)) {
-                $bans->banConfirmedDevices($userId, $state['notify'], $limit, $inUse);
+            $confirmed = self::confirmed($state, $sources, $limit);
+            if ($confirmed !== []) {
+                $bans->banConfirmedDevices($userId, $state['notify'], $limit, $confirmed);
                 $this->forget($userId, $state);
                 return;
-            }
-            // The first uplink check covers a whole window. Nodes also answer at
-            // their regular polls, and an earlier one that happens to coincide
-            // would count part of that window as a check of its own.
-            if (DeviceStateService::countDevices($inUse) > $limit && $since > self::STRIKE_MAX_MS
-                && $elapsed >= self::SETTLE_MS + self::WINDOW_MS) {
-                $state['strike_at'] = $seen;
             }
 
             // Past the residual time, an IP a legacy node still reports is in use.
@@ -394,7 +412,7 @@ class DeviceHandoffService
         if (self::count($legacy) !== 1 || self::count($sources) <= $limit || self::count($others) > $limit) {
             return $disconnects;
         }
-        $inUse = self::inUse($state, $others, $now);
+        $inUse = self::withSlot(self::inUse($state, $others, $now), $state['candidate'], $others);
         if (DeviceStateService::countDevices(array_merge($inUse, ...array_values($legacy))) <= $limit) {
             return $disconnects;
         }
@@ -562,30 +580,123 @@ class DeviceHandoffService
         return self::count($sources) <= self::count($without);
     }
 
-    /** The IPs whose clients are connected in the current check. */
-    private function connected(array $state, array $sources, int $seen): array
+    /** When a check begins and ends, after the request. The first one is 0. */
+    private static function checkTime(int $check): array
     {
-        $connected = [];
-        foreach ($state['answers'] as $nodeId => $answer) {
-            if (abs($answer['at'] - $seen) <= self::EVIDENCE_MS) {
-                array_push($connected, ...array_intersect($answer['live'], $sources[$nodeId] ?? []));
-            }
-        }
-        return self::withSlot(array_values(array_unique($connected)), $state['candidate'], $sources);
+        $begin = self::SETTLE_MS + self::WINDOW_MS + $check * self::WINDOW_MS - self::TIMER_SLACK_MS;
+        return [$begin, $begin + self::EVIDENCE_MS];
     }
 
-    /** The IPs with uplink in the current check, after the network change settled and after any first strike. */
-    private function proven(array $state, array $sources, int $seen): array
+    /**
+     * Add a sample to the evidence. It only ever grows, so the order in which
+     * samples arrive does not matter.
+     *
+     * @param int $at when the sample was taken, at the earliest
+     * @param int $until and at the latest
+     * @param list<string> $live
+     * @param array<string, int> $uplink IP => when it last sent, at the earliest
+     */
+    private static function record(array $state, int $nodeId, int $at, int $until, array $live, array $uplink, int $now): array
     {
-        $since = max($state['started_at'] + self::SETTLE_MS, $seen - self::WINDOW_MS, $state['strike_at']);
-        $proven = [];
-        foreach ($state['answers'] as $nodeId => $answer) {
-            if (abs($answer['at'] - $seen) <= self::EVIDENCE_MS) {
-                $recent = array_filter($answer['uplink'], static fn ($at) => $at > $since);
-                array_push($proven, ...array_intersect(array_map('strval', array_keys($recent)), $sources[$nodeId] ?? []));
+        $start = $state['started_at'];
+        $state['checks'] = array_filter(
+            $state['checks'] ?? [],
+            static fn (int $check) => $start + self::checkTime($check)[1] >= $now - self::LATE_MS - self::WINDOW_MS,
+            ARRAY_FILTER_USE_KEY
+        );
+        $check = (int) floor(($at - $start - self::checkTime(0)[0]) / self::WINDOW_MS);
+        $end = $start + self::checkTime($check)[1];
+        if ($check < 0 || $until > $end || $end < $now - self::LATE_MS || $at <= ($state['since'] ?? 0)) {
+            return $state;
+        }
+        sort($live);
+        if ($live !== [] && !in_array($live, $state['checks'][$check]['live'][$nodeId] ?? [], true)) {
+            $state['checks'][$check]['live'][$nodeId][] = $live;
+        }
+        foreach ($uplink as $ip => $sent) {
+            foreach ([$check, $check - 1] as $of) {
+                // Not before the settle time, and after the end of the check before.
+                $after = $start + ($of > 0 ? self::checkTime($of - 1)[1] : self::SETTLE_MS);
+                if ($of >= 0 && $sent > max($after, $state['since'] ?? 0) && $sent + $until - $at <= $start + self::checkTime($of)[1]) {
+                    $state['checks'][$of]['uplink'][$nodeId][$ip] = true;
+                }
             }
         }
-        return self::withSlot(array_values(array_unique($proven)), $state['candidate'], $sources);
+        return $state;
+    }
+
+    /** Start over when the conditions change under which the evidence counts. */
+    private static function withoutEvidence(array $state, int $now): array
+    {
+        return array_replace($state, ['checks' => [], 'since' => $now]);
+    }
+
+    /**
+     * The IPs of too many devices, if the evidence shows them.
+     *
+     * @return list<string>
+     */
+    private static function confirmed(array $state, array $sources, int $limit): array
+    {
+        $before = [];
+        ksort($state['checks']);
+        foreach ($state['checks'] as $check => $evidence) {
+            // A client that is still connected this long after the change is a
+            // device of its own, in the first check that begins after it.
+            $live = self::checkTime($check)[0] + self::TIMER_SLACK_MS >= self::CONNECTED_MS ? $evidence['live'] ?? [] : [];
+            $connected = self::exceeding([], $live, $state, $sources, $limit);
+            if ($connected !== []) {
+                return $connected;
+            }
+            $uplink = [];
+            foreach ($evidence['uplink'] ?? [] as $nodeId => $ips) {
+                array_push($uplink, ...array_intersect(array_map('strval', array_keys($ips)), $sources[$nodeId] ?? []));
+            }
+            $before[$check] = self::exceeding($uplink, $live, $state, $sources, $limit);
+            if ($before[$check] !== [] && ($before[$check - 1] ?? []) !== []) {
+                return $before[$check];
+            }
+        }
+        return [];
+    }
+
+    /**
+     * Whether the IPs exceed the limit together with those that were connected
+     * in some sample of each node. A node's samples are alternatives: a device
+     * can leave one IP and take another between them.
+     *
+     * @param list<string> $ips
+     * @param array<int, list<list<string>>> $live node ID => the IPs in each of its samples
+     * @return list<string> the IPs, or none
+     */
+    private static function exceeding(array $ips, array $live, array $state, array $sources, int $limit): array
+    {
+        $union = static function (array $one, array $other) use ($state, $sources): array {
+            $union = self::withSlot(array_values(array_unique([...$one, ...$other])), $state['candidate'], $sources);
+            sort($union);
+            return $union;
+        };
+        $unions = [$union($ips, [])];
+        foreach ($live as $nodeId => $samples) {
+            $next = [];
+            foreach ($unions as $known) {
+                foreach ($samples as $sample) {
+                    $next[] = $union($known, array_intersect($sample, $sources[$nodeId] ?? []));
+                }
+            }
+            $unions = array_values(array_unique($next, SORT_REGULAR));
+            // One that another contains adds nothing.
+            $unions = array_filter($unions, static fn (array $one) => array_filter(
+                $unions,
+                static fn (array $other) => $other !== $one && array_diff($one, $other) === []
+            ) === []);
+        }
+        foreach ($unions as $known) {
+            if (DeviceStateService::countDevices($known) > $limit) {
+                return $known;
+            }
+        }
+        return [];
     }
 
     /** Whether the nodes holding the slot show that its device stopped using it. */
@@ -598,7 +709,7 @@ class DeviceHandoffService
         }
         // A legacy node never answers, so a slot it holds is never idle.
         foreach ($nodes as $nodeId) {
-            if (($state['answers'][$nodeId]['at'] ?? 0) < $now - self::ANSWER_FRESH_MS) {
+            if (($state['answered'][$nodeId] ?? 0) < $now - self::ANSWER_FRESH_MS) {
                 return false;
             }
         }
@@ -654,15 +765,16 @@ class DeviceHandoffService
     {
         return [
             'id' => (string) Str::uuid(), 'started_at' => $now, 'woken_at' => $now,
-            // When uplink from too many devices was first found, or 0.
-            'strike_at' => 0,
+            // What samples showed in each check, from when on they count, under
+            // which limit, and when each node last sampled.
+            'checks' => [], 'since' => 0, 'limit' => null, 'answered' => [],
             // When the conflict began, the IPs each node reported then, the last
             // uplink report of each legacy node and the last activity of each IP,
             // at any time and once the change has settled.
             'conflict_at' => $now, 'origin' => $sources, 'uplink' => [], 'active' => [], 'settled' => [],
             // Legacy node ID => end of its last disconnect and how many were sent.
             'disconnects' => [],
-            'sources' => $sources, 'answers' => [], 'candidate' => null, 'notify' => $nodeId,
+            'sources' => $sources, 'candidate' => null, 'notify' => $nodeId,
         ];
     }
 

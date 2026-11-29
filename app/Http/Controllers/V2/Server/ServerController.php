@@ -33,8 +33,12 @@ class ServerController extends Controller
             return response()->json(['checks' => $handoff->checks($node->id), 'now_ms' => now()->getTimestampMs()]);
         }
         if ($request->exists('answers')) {
-            $data = $request->validate(['answers' => 'required|array|max:128', 'sampled_ms' => 'required|integer|min:1']);
-            if (!$handoff->answers($node, self::validAnswers($data['answers']), (int) $data['sampled_ms'])) {
+            $data = $request->validate([
+                'answers' => 'required|array|max:128',
+                'sampled_ms' => 'required|integer|min:1',
+                'sampled_error_ms' => 'required|integer|min:0',
+            ]);
+            if (!$handoff->answers($node, self::validAnswers($data['answers']), (int) $data['sampled_ms'], (int) $data['sampled_error_ms'])) {
                 return response()->json(['message' => 'Some device checks are busy'], 503);
             }
             return response()->json(['checks' => []]);

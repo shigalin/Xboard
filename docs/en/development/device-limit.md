@@ -224,14 +224,29 @@ Downlink, TCP keepalives and data sent to a dead connection are not client data.
 Independent node sequences protect each user's live set from late periodic reports.
 
 The response lists all of the node's users under review and the panel's time (`now_ms`).
-A node reads the connections of all of them at once and answers in requests of at most
-128 users, each with the time of that sample by the panel's clock (`sampled_ms`). The
-panel dates everything in an answer by it, not by its arrival, and compares the samples
-of several nodes. A time in the future counts as the arrival. A failed request does not
-hold back the ones after it. The panel drops answers that a device report with a later
-sequence overtook, so if one of the node's reports took a sequence meanwhile, the node
-samples the users it has not finished again and repeats a request that was already sent,
-once.
+A user is `due` while a check takes place, from half a second before its instant to 4.5
+seconds after it, and for five seconds after the nodes were asked about the user. At its
+timer a node answers about the due users, each once per check; when it is woken, about
+the due ones, at most every two seconds, and those it just admitted; at its regular poll,
+about all. Instants less than a second apart are answered together, and a node follows
+wakes at most every 0.2 seconds. It reads the connections of these users at once and
+sends the answers in requests of at most 128 users without waiting for them before the
+next check, up to 32 samples at a time. Each carries the time of the sample by the
+panel's clock: `sampled_ms` at the earliest and up to `sampled_error_ms` later, which is
+how long the request for the list and the reading took. The panel dates everything in an answer by `sampled_ms`, not by its
+arrival, including the observation of the IPs. A sample was taken before its answer
+arrived, whatever it says. A failed request does not hold back the ones after it.
+
+A sample belongs to the check during which it was certainly taken, or to none; the first
+check is at 65 seconds. An answer about a check that ended more than 45 seconds ago is too
+late, and the panel keeps a check until the one after it can no longer be answered.
+Evidence is only ever added to a check, so the result does not depend on the order in
+which answers arrive, and an additional answer takes nothing away. Everything starts over
+when the conditions change under which it counts: the panel sees another device limit, a
+second address joins the newcomer's, or there is a new newcomer. Only samples and client
+data from after that count. If a device report with a
+later sequence overtook an answer, the report's IPs stand, but the answer still counts as
+evidence about those of them that it names.
 `next_ms` counts from the response, however long the answers take. The `checks` in the
 response to answers are always empty.
 
@@ -250,10 +265,11 @@ least two unanswered keepalives or retransmissions, is dead: the node closes it 
 next check, at most 30 seconds later, instead of leaving the IP online for up to 15
 minutes.
 
-90 seconds after the request, the panel bans if the clients of too many devices are
-connected in one check. By then an earlier network has closed (Android keeps it for 30
-seconds by default) and a client that is gone has been noticed. Checks at 65, 95, 125
-seconds and so on make that 95 seconds in practice. A new newcomer restarts the time.
+From the check at 95 seconds on, the panel bans if the clients of too many devices are
+connected in one check. A node's samples in it are alternatives: one of each node together
+must show them, because a device can leave one IP and take another in between. By 90
+seconds an earlier network has closed (Android keeps it for 30 seconds by default) and a
+client that is gone has been noticed. A new newcomer restarts the time.
 
 Nothing is known about the client, and `live` omits the IP, when:
 
@@ -275,13 +291,13 @@ like a client and stays connected after the client is gone. A relay that is not
 configured as a child node cannot be recognized, so a network change behind one is
 banned like sharing.
 
-For these IPs a check counts client data instead. It finds sharing when enough reported
-IPs to exceed the limit are connected or sent client data in the last 30 seconds,
-reading answers sampled within five seconds of each other as one check. Two checks 25
-to 50 seconds apart must find it, the second from data sent after the first, before the
-panel bans. The first is at least 65 seconds after the request, and data from the first
-35 seconds never counts. Devices that are never active within the same 30 seconds are
-not banned. An unanswered check leaves the authorized IP connected. If the old node
+For these IPs client data counts instead. Data belongs to one check by its own time: sent
+after the check before it ended and before it ends itself, for the first check more than
+35 seconds after the request. Data whose time is too uncertain to tell belongs to none.
+The panel bans when two checks in a row each show that enough reported IPs to exceed the
+limit sent client data or, from 95 seconds on, are connected. Devices that are never
+active in the same check are not banned. Nor is sharing found over a node whose requests
+take so long, about two seconds, that its samples miss the checks. An unanswered check leaves the authorized IP connected. If the old node
 stops reporting, its IP ages out 300 seconds after the last observation.
 
 Answers for one user are serialized by a lock. The panel retries contended answers
@@ -321,7 +337,8 @@ then stays open until the node reports or 1,200 seconds pass, and admissions and
 reports in between keep the node's IPs from the start of the conflict. The legacy nodes whose IPs
 of the user were all reported when the conflict began must hold a single device between
 them, the count must fit the limit without them, and that device must exceed the limit
-together with the IPs in use on handoff nodes. Otherwise nothing is disconnected,
+together with the IPs in use on handoff nodes, where the newcomer's IPv4 and IPv6 address
+are in use together. Otherwise nothing is disconnected,
 so another device of the account is not interrupted, whichever of these nodes it uses.
 A device that moved between two handoff nodes was active on its earlier IP shortly
 before, so apart from the newcomer's, an IP is in use only if it sent client data more

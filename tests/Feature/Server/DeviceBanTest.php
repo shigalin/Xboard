@@ -516,7 +516,7 @@ class DeviceBanTest extends TestCase
         $this->reportHandoffIPs($a, $user, ['192.0.2.1'], 1);
         $this->admitHandoff($b, $user, '198.51.100.2')->assertJsonPath('decision', 'wait');
         $check = $this->handoffCheck($a)['id'];
-        $answer = fn () => $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => [[
+        $answer = fn () => $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => [[
             'id' => $check, 'user_id' => $user->id, 'sequence' => 2, 'ips' => [], 'active' => [], 'live' => [],
         ]]]);
         $lock = Cache::store('redis')->lock("device:handoff:lock:{$user->id}", 10);
@@ -1221,7 +1221,7 @@ class DeviceBanTest extends TestCase
                     [$b, ['198.51.100.2'], ['198.51.100.2']],
                 ]);
             }
-            $this->assertSame($counts, $this->handoffState($user)['strike_at'] > 0, "until {$last}");
+            $this->assertSame($counts, isset($this->handoffState($user)['checks'][0]['uplink'][$a->id]), "until {$last}");
             $this->checkHandoff($user, 95, [
                 [$a, ['192.0.2.1'], ['192.0.2.1' => (int) round((95 - $last) * 1000)]], [$b, ['198.51.100.2'], ['198.51.100.2']],
             ]);
@@ -1239,16 +1239,16 @@ class DeviceBanTest extends TestCase
                 $this->admitHandoff($a, $user, '192.0.2.1', ['192.0.2.1'])->assertJsonPath('decision', 'wait');
             }
             $this->checkHandoff($user, 64.5, [[$a, ['192.0.2.1'], ['192.0.2.1' => 29600]], [$b, ['198.51.100.2'], ['198.51.100.2']]]);
-            $this->assertSame(0, $this->handoffState($user)['strike_at']);
+            $this->assertSame([$b->id], array_keys($this->handoffState($user)['checks'][0]['uplink']));
         }
     }
 
-    public function test_handoff_regular_polls_that_coincide_before_the_first_check_do_not_count(): void
+    public function test_handoff_regular_polls_that_coincide_outside_the_checks_do_not_count(): void
     {
         foreach ([
             // Seconds of the polls, the last uplink of the earlier network, banned.
             [[42, 72, 102], 50, false], [[64.499, 94], 1000, false], [[64.5, 94.5], 1000, true],
-            [[42, 65, 72, 95], 64, false], [[42, 72, 102], 1000, true],
+            [[42, 65, 72, 95], 64, false], [[42, 72, 102], 1000, false],
         ] as $index => [$polls, $last, $banned]) {
             [$user, $a, $b] = $this->startHandoff("poll-{$index}");
             foreach ($polls as $at) {
@@ -1267,8 +1267,10 @@ class DeviceBanTest extends TestCase
         $new = ['198.51.100.2'];
         foreach ([
             // Checks in seconds, the IPs with connected clients on each node, banned.
-            'just before' => [[7, 17, 65, 89.499], $old, $new, false],
-            'at once' => [[89.5], $old, $new, true],
+            'just before' => [[7, 17, 65, 94.499], $old, $new, false],
+            'at once' => [[94.5], $old, $new, true],
+            'end of the check' => [[99.5], $old, $new, true],
+            'between checks' => [[99.501, 110, 124.499], $old, $new, false],
             'scheduled' => [[65, 95], $old, $new, true],
             'earlier client gone' => [[95, 125, 155], [], $new, false],
             'new client gone' => [[95, 125, 155], $old, [], false],
@@ -1302,7 +1304,7 @@ class DeviceBanTest extends TestCase
         // Saving a state does not move its user to another place.
         $state = $this->handoffState(User::find($users[0]));
         $answer = ['id' => $state['id'], 'user_id' => $users[0], 'sequence' => 2, 'ips' => ['192.0.2.1'], 'active' => [], 'live' => []];
-        $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => [$answer]])->assertOk()->assertJsonPath('checks', []);
+        $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => [$answer]])->assertOk()->assertJsonPath('checks', []);
         $this->assertSame($users, array_column($checks($a), 'user_id'));
 
         // Nodes answer in requests of at most 128 users each.
@@ -1310,7 +1312,7 @@ class DeviceBanTest extends TestCase
         $states = array_column($checks($a), 'id', 'user_id');
         foreach (array_chunk($users, 128) as $batch) {
             foreach ([[$a, '192.0.2.1'], [$b, '198.51.100.2']] as [$node, $ip]) {
-                $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => array_map(fn (int $id) => [
+                $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => array_map(fn (int $id) => [
                     'id' => $states[$id], 'user_id' => $id, 'sequence' => 3, 'ips' => [$ip], 'active' => [], 'live' => [$ip],
                 ], $batch)])->assertOk();
             }
@@ -1324,7 +1326,7 @@ class DeviceBanTest extends TestCase
         [$user, $a, $b] = $this->startHandoff('moved');
         $other = $this->makeUser('unlimited@example.com');
         $user->update(['group_id' => 2]);
-        $answers = fn (Server $node, string $ip) => $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => [
+        $answers = fn (Server $node, string $ip) => $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => [
             ['id' => $this->handoffState($user)['id'], 'user_id' => $user->id, 'sequence' => 5, 'ips' => [$ip], 'active' => [], 'live' => [$ip]],
             ['id' => 'x', 'user_id' => $other->id, 'sequence' => 6, 'ips' => [], 'active' => [], 'live' => []],
             ['id' => 'x', 'user_id' => 999999, 'sequence' => 7, 'ips' => [], 'active' => [], 'live' => []],
@@ -1353,7 +1355,7 @@ class DeviceBanTest extends TestCase
 
     public function test_handoff_connected_clients_are_read_from_answers_that_arrived_together(): void
     {
-        foreach ([[5, true], [5.1, false]] as $index => [$gap, $together]) {
+        foreach ([[0, true], [4.5, true], [4.501, false]] as $index => [$gap, $together]) {
             [$user, $a, $b] = $this->startHandoff("connected-together-{$index}");
             $this->checkHandoff($user, 95, [[$a, ['192.0.2.1'], [], ['192.0.2.1']]]);
             $this->checkHandoff($user, 95 + $gap, [[$b, ['198.51.100.2'], [], ['198.51.100.2']]]);
@@ -1369,17 +1371,18 @@ class DeviceBanTest extends TestCase
         foreach ([
             // Connected clients.
             'late' => [true, [[95, 0, 95, 20]], true], 'both late' => [true, [[95, 25, 95, 29]], true],
-            'apart' => [true, [[95, 0, 100.001, 0]], false], 'just together' => [true, [[95, 0, 100, 0]], true],
-            'later sample first' => [true, [[100, 0, 95, 6]], true], 'much later sample first' => [true, [[100.001, 0, 95, 6]], false],
-            'too early, arrived after' => [true, [[89.4, 3, 89.4, 3]], false], 'exactly' => [true, [[89.5, 3, 89.5, 3]], true],
+            'after the check' => [true, [[95, 0, 99.501, 0]], false], 'at its end' => [true, [[95, 0, 99.5, 0]], true],
+            'before the check' => [true, [[94.499, 3, 95, 3]], false], 'at its beginning' => [true, [[94.5, 3, 95, 3]], true],
+            'later sample first' => [true, [[99, 0, 95, 6]], true], 'in the next check' => [true, [[125, 0, 95, 30]], false],
+            // The check ended 99.5 seconds after the change.
+            'just in time' => [true, [[95, 49.5, 95, 49.5]], true], 'too late' => [true, [[95, 49.501, 95, 49.501]], false],
+            'only one too late' => [true, [[95, 0, 95, 49.501]], false],
             // Uplink, in two checks.
             'uplink' => [false, $together(65, 95), true], 'uplink late' => [false, [[65, 0, 65, 8], [95, 0, 95, 12]], true],
-            'uplink, much later sample first' => [false, [[65, 0, 65, 0], [100.001, 0, 95, 6]], false],
-            'uplink apart' => [false, [[65, 0, 70.001, 0], [95, 0, 100.001, 0]], false],
-            'first too early' => [false, [[64.4, 4, 64.4, 4], [94, 0, 94, 0]], false],
-            'checks too close' => [false, [[65, 0, 65, 0], [89.9, 6, 89.9, 6]], false],
-            // Arrives after the next check of the other node has started.
-            'too late' => [true, [[95, 29, 101, 0]], false],
+            'uplink, one after the check' => [false, [[65, 0, 69.501, 0], [95, 0, 99.501, 0]], false],
+            'uplink, one before the check' => [false, [[64.499, 4, 65, 4], [95, 0, 95, 0]], false],
+            'uplink, both very late' => [false, [[65, 49, 65, 49], [95, 49.5, 95, 49.5]], true],
+            'uplink, second too late' => [false, [[65, 0, 65, 0], [95, 49.501, 95, 49.501]], false],
         ] as $case => [$connected, $checks, $banned]) {
             [$user, $a, $b] = $this->startHandoff('sampled-' . crc32($case));
             foreach ($checks as [$atA, $lateA, $atB, $lateB]) {
@@ -1396,6 +1399,477 @@ class DeviceBanTest extends TestCase
         }
     }
 
+    /** @param list<array{0: int, 1: float, 2?: float, 3?: bool}> $samples node, when it sampled, how much later that can have been, whether it shows its IP in use; in order of arrival */
+    private function banAfterSamples(string $name, int $limit, array $samples, bool $connected): bool
+    {
+        $this->travelBack();
+        $user = $this->makeUser("{$name}@example.com");
+        $user->update(['device_limit' => $limit]);
+        $ips = ['192.0.2.1', '198.51.100.2', '203.0.113.3'];
+        $nodes = array_map(fn () => $this->makeServer(1), range(0, $limit));
+        $this->freezeTime();
+        $this->enableHandoff(...$nodes);
+        foreach (array_slice($nodes, 0, $limit) as $n => $node) {
+            $this->reportHandoffIPs($node, $user, [$ips[$n]], 1);
+        }
+        $this->admitHandoff($nodes[$limit], $user, $ips[$limit]);
+        $this->travel(2)->seconds();
+        $this->admitHandoff($nodes[$limit], $user, $ips[$limit]);
+        $this->reportHandoffIPs($nodes[$limit], $user, [$ips[$limit]], 1);
+        $end = max(array_column($samples, 1)) + 8;
+        foreach ($samples as $index => $sample) {
+            if (Redis::exists("device:handoff:user:{$user->id}")) {
+                [$n, $at] = $sample;
+                $this->travelHandoff($user, $end);
+                $this->answerHandoff($nodes[$n], $user, $this->handoffState($user)['id'], 100 + $index, [$ips[$n]],
+                    $connected || !($sample[3] ?? true) ? [] : [$ips[$n]], $connected && ($sample[3] ?? true) ? [$ips[$n]] : [], $end - $at, $sample[2] ?? 0);
+            }
+        }
+        return app(DeviceBanService::class)->activeDeadline($user->id) !== null;
+    }
+
+    public function test_handoff_result_does_not_depend_on_the_order_in_which_samples_arrive(): void
+    {
+        $permutations = function (array $items) use (&$permutations): array {
+            if (count($items) < 2) {
+                return [$items];
+            }
+            $all = [];
+            foreach ($items as $i => $item) {
+                foreach ($permutations(array_values(array_diff_key($items, [$i => true]))) as $rest) {
+                    $all[] = [$item, ...$rest];
+                }
+            }
+            return $all;
+        };
+        foreach ([
+            // Connected clients: limit, samples, banned. A sample is the node, its time
+            // and, if it shows something else, whether its client was connected.
+            'all together' => [2, [[0, 95], [1, 97.5], [2, 99.5]], true, true],
+            'one after the check' => [2, [[0, 95], [1, 97.5], [2, 99.501]], true, false],
+            'one too early' => [1, [[0, 94.499], [1, 95]], true, false],
+            'one node answers again' => [1, [[0, 95], [0, 101], [1, 95]], true, true],
+            'one node answers again at once' => [1, [[0, 95], [0, 96], [1, 95]], true, true],
+            'it no longer knows' => [1, [[0, 95], [0, 96, 0, false], [1, 95]], true, true],
+            'it knows only later' => [1, [[0, 95, 0, false], [0, 96], [1, 95]], true, true],
+            'both change' => [1, [[0, 95], [0, 96, 0, false], [1, 95, 0, false], [1, 96]], true, true],
+            'never together' => [1, [[0, 95], [0, 125, 0, false], [1, 95, 0, false], [1, 125]], true, false],
+            // Uplink, in two checks.
+            'two checks' => [1, [[0, 65], [1, 65], [0, 95], [1, 95]], false, true],
+            'two checks, shifted' => [1, [[0, 65], [1, 69], [0, 96], [1, 95]], false, true],
+            'one check' => [1, [[0, 65], [1, 65], [0, 95]], false, false],
+            'not in a row' => [1, [[0, 65], [1, 65], [0, 95, 0, false], [1, 95]], false, false],
+            'first check incomplete' => [1, [[0, 64.4], [1, 65], [0, 95], [1, 95]], false, false],
+        ] as $case => [$limit, $samples, $connected, $banned]) {
+            foreach ($permutations($samples) as $order => $permutation) {
+                $this->assertSame($banned, $this->banAfterSamples('order-' . crc32($case) . "-{$order}", $limit, $permutation, $connected), "{$case}: " . json_encode($permutation));
+            }
+        }
+    }
+
+    /**
+     * The rules of device-limit.md, written down directly: whether the samples
+     * that count show that the limit is exceeded. Times are milliseconds since
+     * the request, and every choice of one sample per node is tried.
+     *
+     * @param list<array{node: int, at: int, until: int, live: list<string>, uplink: array<string, int>}> $samples
+     */
+    private function evidenceExceeds(array $samples, array $sources, ?array $candidate, int $limit, int $since, int $now): bool
+    {
+        $begin = fn (int $check) => 64500 + 30000 * $check;
+        $pair = array_filter([$candidate['ip'] ?? null, $candidate['also'] ?? null]);
+        $exceeds = function (array $ips) use ($pair, $sources, $limit): bool {
+            if (array_intersect($ips, $pair) !== []) {
+                $ips = [...$ips, ...array_intersect($pair, array_merge([], ...array_values($sources)))];
+            }
+            $ips = array_unique($ips);
+            $six = count(array_filter($ips, fn ($ip) => str_contains($ip, ':')));
+            return max($six, count($ips) - $six) > $limit;
+        };
+        $hit = [];
+        for ($check = 0; $check < 12; $check++) {
+            if ($begin($check) + 5000 < $now - 75000) {
+                continue;
+            }
+            $uplink = [];
+            $live = [];
+            foreach ($samples as $sample) {
+                $own = intdiv($sample['at'] - 64500, 30000);
+                if ($sample['at'] < 64500 || $sample['until'] > $begin($own) + 5000 || $sample['at'] <= $since) {
+                    continue;
+                }
+                foreach ($sample['uplink'] as $ip => $sent) {
+                    $first = $check === 0 ? 35000 : $begin($check - 1) + 5000;
+                    if ($sent > max($first, $since) && $sent + $sample['until'] - $sample['at'] <= $begin($check) + 5000 && $own - $check <= 1 && $own >= $check) {
+                        $uplink = [...$uplink, ...array_intersect([$ip], $sources[$sample['node']] ?? [])];
+                    }
+                }
+                if ($own === $check && $check >= 1) {
+                    $live[$sample['node']][] = array_intersect($sample['live'], $sources[$sample['node']] ?? []);
+                }
+            }
+            $choices = [[]];
+            foreach ($live as $options) {
+                $choices = array_merge(...array_map(fn ($chosen) => array_map(fn ($option) => [...$chosen, ...$option], $options), $choices));
+            }
+            $hit[$check] = false;
+            foreach ($choices as $chosen) {
+                if ($exceeds($chosen)) {
+                    return true;
+                }
+                $hit[$check] = $hit[$check] || $exceeds([...$chosen, ...$uplink]);
+            }
+            if ($hit[$check] && ($hit[$check - 1] ?? false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public function test_handoff_judges_random_samples_like_the_rules_written_down_directly(): void
+    {
+        $seed = 20261129;
+        $random = function (int $max) use (&$seed): int {
+            $seed = ($seed * 1103515245 + 12345) & 0x7fffffff;
+            return intdiv($seed, 65536) % ($max + 1);
+        };
+        $pick = fn (array $of) => $of[$random(count($of) - 1)];
+        $seen = ['banned' => 0, 'not banned' => 0, 'limit changed' => 0, 'paired' => 0, 'too late' => 0, 'outside' => 0, 'banned in two checks' => 0];
+        for ($case = 0; $case < 250; $case++) {
+            $this->travelBack();
+            $limit = $pick([1, 1, 2]);
+            $user = $this->makeUser("random-{$case}@example.com");
+            $user->update(['device_limit' => $limit]);
+            $nodes = array_map(fn () => $this->makeServer(1), range(0, $limit));
+            $ips = array_map(fn ($n) => ["192.0.2.{$n}", "2001:db8::{$n}"], range(1, $limit + 1));
+            // The last node has the newcomer, at first with its IPv4 address only.
+            $ips[$limit] = [$ips[$limit][0]];
+            $this->freezeTime();
+            $this->enableHandoff(...$nodes);
+            foreach (array_slice($nodes, 0, $limit) as $n => $node) {
+                $this->reportHandoffIPs($node, $user, $ips[$n], 1);
+            }
+            $this->admitHandoff($nodes[$limit], $user, $ips[$limit][0]);
+            $this->travel(2)->seconds();
+            $this->admitHandoff($nodes[$limit], $user, $ips[$limit][0]);
+            $this->reportHandoffIPs($nodes[$limit], $user, $ips[$limit], 1);
+            $start = $this->handoffState($user)['started_at'];
+            $useUplink = $random(1) === 0;
+
+            $events = [];
+            foreach (range(0, 2) as $check) {
+                foreach (array_keys($nodes) as $n) {
+                    foreach (range(0, $random(1)) as $_) {
+                        $at = 65000 + 30000 * $check + $pick($useUplink ? [-500, 0, 0, 0, 100, 100, 700, 2000, 4400, 4501] : [-501, -500, 0, 100, 700, 2000, 4400, 4500, 4501]);
+                        $error = $pick([0, 0, 1, 300, 2500]);
+                        $events[] = [$at + $pick($useUplink ? [0, 0, 5, 300, 2500, 6000, 18000, 49000] : [0, 0, 5, 300, 2500, 6000, 18000, 44000, 49000, 52000]), 'sample', $n, $at, $error];
+                    }
+                }
+            }
+            if ($random(3) === 0) {
+                $events[] = [65000 + $random(70) * 1000, 'limit', $pick([1, 2]), 0, 0];
+            }
+            if ($random(3) === 0) {
+                $events[] = [65000 + $random(70) * 1000, 'pair', 0, 0, 0];
+            }
+            usort($events, fn ($x, $y) => $x[0] <=> $y[0]);
+
+            $samples = [];
+            $since = 0;
+            $known = null;
+            $sequence = 100;
+            foreach ($events as [$time, $kind, $n, $at, $error]) {
+                if (!Redis::exists("device:handoff:user:{$user->id}")) {
+                    break;
+                }
+                $this->travelTo(\Illuminate\Support\Carbon::createFromTimestampMs($start + $time));
+                if ($kind === 'limit') {
+                    $seen['limit changed'] += (int) ($limit !== $n);
+                    $limit = $n;
+                    $user->update(['device_limit' => $limit]);
+                    continue;
+                }
+                if ($kind === 'pair') {
+                    $node = end($nodes);
+                    $this->admitHandoff($node, $user, '2001:db8::99', $ips[array_key_last($ips)]);
+                    if (Redis::exists("device:handoff:user:{$user->id}") && ($this->handoffState($user)['candidate']['also'] ?? null) !== null) {
+                        $ips[array_key_last($ips)][] = '2001:db8::99';
+                        $this->reportHandoffIPs($node, $user, $ips[array_key_last($ips)], ++$sequence);
+                        $seen['paired']++;
+                        $since = $time;
+                    }
+                    continue;
+                }
+                $uplink = $live = [];
+                foreach ($ips[$n] as $ip) {
+                    if (!$useUplink && $random(3) > 0) {
+                        $live[] = $ip;
+                    }
+                    if ($useUplink && $random(4) > 0) {
+                        $uplink[$ip] = $pick([0, 0, 0, 0, 0, 0, 400, 400, 5000, 25400, 25500, 29000, 33000, 60000]);
+                    }
+                }
+                if ($known !== null && $known !== $limit) {
+                    $since = $time;
+                }
+                $known = $limit;
+                $check = intdiv($at - 64500, 30000);
+                $late = $at >= 64500 && 69500 + 30000 * $check < $time - 45000;
+                $seen['too late'] += (int) $late;
+                $seen['outside'] += (int) ($at < 64500 || min($time, $at + $error) > 69500 + 30000 * $check);
+                if (!$late) {
+                    $samples[] = ['node' => $nodes[$n]->id, 'at' => $at, 'until' => min($time, $at + $error), 'live' => $live,
+                        'uplink' => array_map(fn ($idle) => $at - $idle, $uplink)];
+                }
+                $candidate = $this->handoffState($user)['candidate'];
+                $this->answerHandoff($nodes[$n], $user, $this->handoffState($user)['id'], ++$sequence, $ips[$n], $uplink, $live, ($time - $at) / 1000, $error / 1000);
+                $sources = app(DeviceBanService::class)->getAdmissionSources($user->id);
+                $sources = $sources ?: array_combine(array_column($nodes, 'id'), $ips);
+                $expected = $this->evidenceExceeds($samples, $sources, $candidate, $limit, $since, $time);
+                $banned = app(DeviceBanService::class)->activeDeadline($user->id) !== null;
+                $this->assertSame($expected, $banned, "case {$case} at {$time}: limit {$limit}, since {$since}, samples " . json_encode($samples));
+                if ($banned) {
+                    $seen['banned in two checks'] += (int) $useUplink;
+                    break;
+                }
+            }
+            $seen[app(DeviceBanService::class)->activeDeadline($user->id) !== null ? 'banned' : 'not banned']++;
+        }
+        // The cases are worth something only if they reach all of this.
+        foreach ($seen as $what => $times) {
+            $this->assertGreaterThan(15, $times, $what . ': ' . json_encode($seen));
+        }
+    }
+
+    public function test_handoff_a_changed_limit_does_not_judge_what_was_seen_before(): void
+    {
+        // Both devices were connected while the limit allowed it, and stopped before it was lowered.
+        foreach ([false, true] as $still) {
+            $user = $this->makeUser('lowered-' . (int) $still . '@example.com');
+            $user->update(['device_limit' => 2]);
+            [$a, $b, $c] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+            $this->freezeTime();
+            $this->enableHandoff($a, $b, $c);
+            // A third IP, which is not in use, keeps the review open.
+            foreach ([[$a, '192.0.2.1'], [$b, '198.51.100.2'], [$c, '203.0.113.3']] as [$node, $ip]) {
+                $this->reportHandoffIPs($node, $user, [$ip], 1);
+            }
+            $both = [[$a, ['192.0.2.1'], [], ['192.0.2.1']], [$b, ['198.51.100.2'], [], ['198.51.100.2']]];
+            $none = [[$a, ['192.0.2.1'], []], [$b, ['198.51.100.2'], []]];
+            $this->checkHandoff($user, 95, $both);
+            $user->update(['device_limit' => 1]);
+            $this->checkHandoff($user, 110, $still ? $both : $none);
+            $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id));
+            $this->checkHandoff($user, 125, $still ? $both : $none);
+            $this->assertSame($still, app(DeviceBanService::class)->activeDeadline($user->id) !== null);
+        }
+    }
+
+    public function test_handoff_an_address_paired_later_does_not_count_earlier(): void
+    {
+        foreach ([false, true] as $still) {
+            $user = $this->makeUser('paired-' . (int) $still . '@example.com');
+            [$a, $b] = [$this->makeServer(1), $this->makeServer(1)];
+            $this->freezeTime();
+            $this->enableHandoff($a, $b);
+            $this->reportHandoffIPs($a, $user, ['192.0.2.1', '2001:db8::1'], 1);
+            $this->admitHandoff($b, $user, '2001:db8::2');
+            $this->travel(2)->seconds();
+            $this->admitHandoff($b, $user, '2001:db8::2');
+            $this->reportHandoffIPs($b, $user, ['2001:db8::2'], 1);
+            // The earlier device's IPv4 and the newcomer's IPv6 address are one device.
+            $this->checkHandoff($user, 95, [[$a, ['192.0.2.1', '2001:db8::1'], [], ['192.0.2.1']], [$b, ['2001:db8::2'], [], ['2001:db8::2']]]);
+            $this->travelHandoff($user, 110);
+            $this->admitHandoff($b, $user, '198.51.100.2', ['2001:db8::2'])->assertJsonPath('decision', 'allow');
+            $this->assertSame('198.51.100.2', $this->handoffState($user)['candidate']['also']);
+            $this->reportHandoffIPs($b, $user, ['2001:db8::2', '198.51.100.2'], 5000);
+            $this->checkHandoff($user, 115, [[$a, ['192.0.2.1', '2001:db8::1'], []]]);
+            $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id));
+            $this->checkSequence += 6000;
+            $this->checkHandoff($user, 125, [
+                [$a, ['192.0.2.1', '2001:db8::1'], [], $still ? ['192.0.2.1'] : []], [$b, ['2001:db8::2', '198.51.100.2'], [], ['2001:db8::2']],
+            ]);
+            $this->assertSame($still, app(DeviceBanService::class)->activeDeadline($user->id) !== null);
+        }
+    }
+
+    public function test_handoff_samples_of_one_node_are_alternatives(): void
+    {
+        // Limit 2. The first node holds two devices, the second one the newcomer.
+        [$a1, $a2, $b1] = ['192.0.2.1', '192.0.2.2', '198.51.100.2'];
+        foreach ([
+            'both, then one' => [[[$a1, $a2], [$a1]], true], 'one, then both' => [[[$a1], [$a1, $a2]], true],
+            'both, then the other' => [[[$a1, $a2], [$a2]], true], 'both, then neither' => [[[$a1, $a2], []], true],
+            // A device left one and took the other: never three at a time.
+            'one, then the other' => [[[$a1], [$a2]], false],
+            'one, the other, both' => [[[$a1], [$a2], [$a2, $a1]], true],
+        ] as $case => [$samples, $banned]) {
+            foreach ([false, true] as $newcomerFirst) {
+                $user = $this->makeUser('alternatives-' . crc32($case) . (int) $newcomerFirst . '@example.com');
+                $user->update(['device_limit' => 2]);
+                [$a, $b] = [$this->makeServer(1), $this->makeServer(1)];
+                $this->freezeTime();
+                $this->enableHandoff($a, $b);
+                $this->reportHandoffIPs($a, $user, [$a1, $a2], 1);
+                $this->admitHandoff($b, $user, $b1);
+                $this->travel(2)->seconds();
+                $this->admitHandoff($b, $user, $b1);
+                $this->reportHandoffIPs($b, $user, [$b1], 1);
+                $newcomer = fn () => $this->checkHandoff($user, 97, [[$b, [$b1], [], [$b1]]]);
+                $newcomerFirst && $newcomer();
+                foreach ($samples as $i => $live) {
+                    if (Redis::exists("device:handoff:user:{$user->id}")) {
+                        $this->travelHandoff($user, 98);
+                        $this->answerHandoff($a, $user, $this->handoffState($user)['id'], ++$this->checkSequence, [$a1, $a2], [], $live, 3 - $i);
+                    }
+                }
+                $newcomerFirst || $newcomer();
+                $this->assertSame($banned, app(DeviceBanService::class)->activeDeadline($user->id) !== null, "{$case}, newcomer first: " . (int) $newcomerFirst);
+            }
+        }
+    }
+
+    public function test_handoff_tells_nodes_whose_check_takes_place(): void
+    {
+        [$user, $a, $b] = $this->startHandoff('due');
+        foreach ([
+            [2, true], [5, true], [5.001, false], [6.499, false], [6.5, true], [11.5, true], [11.501, false], [16.5, true], [21.5, true], [21.501, false],
+            [64.499, false], [64.5, true], [69.5, true], [69.501, false], [94.499, false], [94.5, true], [99.5, true], [99.501, false], [304.5, true],
+        ] as [$at, $due]) {
+            $this->travelHandoff($user, $at);
+            $this->assertSame($due, $this->handoffCheck($a)['due'], "{$at}");
+        }
+        // Nodes are asked again when another node reports the user.
+        $c = $this->makeServer(1);
+        $this->enableHandoff($c);
+        $this->travelHandoff($user, 310);
+        $this->assertFalse($this->handoffCheck($a)['due']);
+        $this->reportHandoffIPs($c, $user, ['198.51.100.2'], 1);
+        foreach ([[310, true], [315, true], [315.001, false]] as [$at, $due]) {
+            $this->travelHandoff($user, $at);
+            $this->assertSame($due, $this->handoffCheck($c)['due'], "{$at}");
+        }
+    }
+
+    public function test_handoff_uncertain_samples_are_not_taken_to_be_together(): void
+    {
+        foreach ([
+            'certain' => [[[0, 95], [1, 99.5]], true],
+            'uncertain, still in the check' => [[[0, 95, 4.5], [1, 98, 1.5]], true],
+            'one can be after it' => [[[0, 95, 4.501], [1, 95]], false],
+            'the other can be' => [[[0, 95], [1, 98, 1.501]], false],
+            'one can be before it' => [[[0, 94.499, 2], [1, 95]], false],
+        ] as $case => [$samples, $banned]) {
+            foreach ([$samples, array_reverse($samples)] as $order => $arrival) {
+                $this->assertSame($banned, $this->banAfterSamples('error-' . crc32($case) . "-{$order}", 1, $arrival, true), $case);
+            }
+        }
+    }
+
+    public function test_handoff_sample_was_taken_before_its_answer_arrived(): void
+    {
+        // However uncertain the time is, its arrival bounds it.
+        [$user, $a, $b] = $this->startHandoff('bounded');
+        foreach ([[$a, '192.0.2.1'], [$b, '198.51.100.2']] as [$node, $ip]) {
+            $this->travelHandoff($user, 95);
+            $this->answerHandoff($node, $user, $this->handoffState($user)['id'], ++$this->checkSequence, [$ip], [], [$ip], 0.2, 60);
+        }
+        $this->assertNotNull(app(DeviceBanService::class)->activeDeadline($user->id));
+    }
+
+    public function test_handoff_evidence_is_kept_until_the_next_check_can_no_longer_be_answered(): void
+    {
+        [$user, $a, $b] = $this->startHandoff('kept');
+        $checks = fn () => array_keys($this->handoffState($user)['checks']);
+        $live = [[$a, ['192.0.2.1'], ['192.0.2.1'], ['192.0.2.1']]];
+        foreach ([64.4, 65, 70, 95, 125, 144.5] as $at) {
+            $this->checkHandoff($user, $at, $live);
+        }
+        // The first check ended after 69.5 seconds, and the one after it can be answered for 45 more.
+        $this->assertSame([0, 1, 2], $checks());
+        $this->checkHandoff($user, 144.501, $live);
+        $this->assertSame([1, 2], $checks());
+        // The same again adds nothing, however often a node answers.
+        for ($i = 0; $i < 20; $i++) {
+            $this->checkHandoff($user, 155 + $i / 10, $live);
+        }
+        $this->assertSame([['192.0.2.1']], $this->handoffState($user)['checks'][3]['live'][$a->id]);
+        foreach ([['2001:db8::1', '192.0.2.1'], ['192.0.2.1', '2001:db8::1'], []] as $ips) {
+            $this->checkHandoff($user, 158, [[$a, ['192.0.2.1'], [], $ips]]);
+        }
+        $this->assertCount(2, $this->handoffState($user)['checks'][3]['live'][$a->id]);
+    }
+
+    public function test_handoff_uplink_belongs_to_one_check_by_its_own_time(): void
+    {
+        foreach ([
+            // When the node sampled, how much later that can have been, how long before that the IP sent, checks.
+            [65, 0, 29.999, [0]], [65, 0, 30, []], [69.5, 0, 0, [0]], [95, 0, 25.499, [1]], [95, 0, 25.5, [0]], [95, 0, 59.999, [0]], [95, 0, 60, []],
+            [95, 1, 25.499, [1]], [95, 1, 25.5, []], [95, 1, 26.499, []], [95, 1, 26.5, [0]], [125, 0, 55.5, []], [125, 0, 55.4, [1]], [80, 0, 1, []],
+        ] as $case => [$at, $error, $idle, $checks]) {
+            [$user, $a, $b] = $this->startHandoff("belongs-{$case}");
+            $this->travelHandoff($user, $at + $error);
+            $this->answerHandoff($a, $user, $this->handoffState($user)['id'], ++$this->checkSequence, ['192.0.2.1'], ['192.0.2.1' => (int) round($idle * 1000)], [], $error, $error);
+            $found = array_keys(array_filter($this->handoffState($user)['checks'], fn ($check) => isset($check['uplink'][$a->id]['192.0.2.1'])));
+            $this->assertSame($checks, $found, "case {$case}");
+        }
+    }
+
+    public function test_handoff_answer_overtaken_by_a_report_still_counts_as_evidence(): void
+    {
+        [$user, $a, $b] = $this->startHandoff('overtaken');
+        // A report that took a later sequence arrives first, in every check.
+        $this->travelHandoff($user, 95);
+        $this->reportHandoffIPs($a, $user, ['192.0.2.1'], 1000);
+        $this->answerHandoff($a, $user, $this->handoffState($user)['id'], 900, ['192.0.2.8'], [], ['192.0.2.1', '192.0.2.8']);
+        // Its IPs stand: the answer neither restores nor removes any.
+        $this->assertEqualsCanonicalizing(["{$a->id}:192.0.2.1", "{$b->id}:198.51.100.2"], Redis::hkeys("user_devices:{$user->id}"));
+        $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id));
+        $this->checkHandoff($user, 95, [[$b, ['198.51.100.2'], [], ['198.51.100.2']]]);
+        $this->assertNotNull(app(DeviceBanService::class)->activeDeadline($user->id));
+
+        // What it says about an IP that the report no longer has does not count.
+        [$user, $a, $b] = $this->startHandoff('overtaken-gone');
+        $this->travelHandoff($user, 95);
+        $this->reportHandoffIPs($a, $user, ['192.0.2.9'], 1000);
+        $this->answerHandoff($a, $user, $this->handoffState($user)['id'], 900, ['192.0.2.1'], [], ['192.0.2.1']);
+        $this->checkHandoff($user, 95, [[$b, ['198.51.100.2'], [], ['198.51.100.2']]]);
+        $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id));
+    }
+
+    public function test_handoff_newcomers_pair_is_one_device_when_the_legacy_node_is_asked(): void
+    {
+        foreach (['203.0.113.2', '2001:db8::c'] as $used) {
+            $user = $this->makeUser('pair-' . crc32($used) . '@example.com');
+            [$legacy, $new] = [$this->makeServer(1), $this->makeServer(1)];
+            $this->freezeTime();
+            $this->enableHandoff($new);
+            $this->reportHandoffIPs($legacy, $user, ['192.0.2.1'], 1);
+            $this->admitHandoff($new, $user, '203.0.113.2');
+            $this->travel(2)->seconds();
+            $this->admitHandoff($new, $user, '203.0.113.2');
+            $this->reportHandoffIPs($new, $user, ['203.0.113.2'], 1);
+            $this->admitHandoff($new, $user, '2001:db8::c', ['203.0.113.2'])->assertJsonPath('decision', 'allow');
+            $this->reportHandoffIPs($new, $user, ['203.0.113.2', '2001:db8::c'], 2);
+            $this->checkHandoff($user, 7, [[$new, ['203.0.113.2', '2001:db8::c'], [$used]]]);
+            $this->assertArrayHasKey($user->id, $this->handoffBans($legacy), $used);
+        }
+    }
+
+    public function test_handoff_late_sample_does_not_look_like_an_observation_after_the_residual_time(): void
+    {
+        foreach ([[1198.5, 1203, false], [1203, 1203, true]] as [$sampled, $arrives, $banned]) {
+            $user = $this->makeUser('residual-' . (int) ($sampled * 10) . '@example.com');
+            [$legacy, $new] = [$this->makeServer(1), $this->makeServer(1)];
+            $this->freezeTime();
+            $this->startLegacyConflict($legacy, $new, $user);
+            $this->ageHandoffConflict($user, $arrives);
+            $this->reportHandoffIPs($legacy, $user, ['192.0.2.1'], 2);
+            $this->answerHandoff($new, $user, $this->handoffState($user)['id'], 9, ['198.51.100.2'], [], [], $arrives - $sampled);
+            $this->assertSame($banned, app(DeviceBanService::class)->activeDeadline($user->id) !== null, "sampled at {$sampled}");
+        }
+    }
+
     public function test_handoff_sends_its_time_and_does_not_believe_samples_from_the_future(): void
     {
         [$user, $a, $b] = $this->startHandoff('clock');
@@ -1404,11 +1878,14 @@ class DeviceBanTest extends TestCase
             ->assertJsonPath('now_ms', now()->getTimestampMs());
         $this->answerHandoff($b, $user, $this->handoffState($user)['id'], 5, ['198.51.100.2'], ['198.51.100.2' => 1000], [], -60);
         $state = $this->handoffState($user);
-        $this->assertSame(now()->getTimestampMs(), $state['answers'][$b->id]['at']);
+        $this->assertSame(now()->getTimestampMs(), $state['answered'][$b->id]);
         $this->assertSame(now()->getTimestampMs() - 1000, $state['active']['198.51.100.2']);
-        // Nor does a late one look newer than it is.
+        // Nor does a late one look newer than it is, or take the place of a newer one.
         $this->answerHandoff($b, $user, $state['id'], 6, ['198.51.100.2'], ['198.51.100.2' => 1000], ['198.51.100.2'], 2);
-        $this->assertSame(now()->getTimestampMs() - 2000, $this->handoffState($user)['answers'][$b->id]['at']);
+        $this->assertSame($state['answered'], $this->handoffState($user)['answered']);
+        $this->travelHandoff($user, 45);
+        $this->answerHandoff($b, $user, $state['id'], 7, ['198.51.100.2'], [], [], 2);
+        $this->assertSame(now()->getTimestampMs() - 2000, $this->handoffState($user)['answered'][$b->id]);
         $this->checkHandoff($user, 97, [[$a, ['192.0.2.1'], []]]);
         $this->answerHandoff($b, $user, $state['id'], 999, ['198.51.100.2'], [], ['198.51.100.2'], 2);
         foreach (['active', 'settled'] as $kind) {
@@ -1519,17 +1996,13 @@ class DeviceBanTest extends TestCase
             // Seconds of each check => idle time of the earlier IP, or null if it sent nothing.
             'twice' => [[65 => 0, 95 => 0], true],
             'same uplink' => [[65 => 0, 95 => 30000], false],
-            'uplink since' => [[65 => 0, 95 => 29999], true],
-            'same uplink, sooner' => [[65 => 0, 90 => 25000], false],
-            'uplink since, sooner' => [[65 => 0, 90 => 24999], true],
-            'too close' => [['65' => 0, '89.9' => 0], false],
-            'close enough' => [[65 => 0, 90 => 0], true],
-            'too close, then later' => [[65 => 0, 80 => 0, 95 => 0], true],
-            'last allowed' => [[65 => 0, 115 => 0], true],
+            'uplink in the same check' => [[65 => 0, 95 => 25500], false],
+            'uplink since' => [[65 => 0, 95 => 25499], true],
+            'outside the checks' => [[65 => 0, 90 => 0], false],
+            'too close' => [[65 => 0, 69 => 0], false],
             'not in a row' => [[65 => 0, 95 => null, 125 => 0], false],
             'a new pair' => [[65 => 0, 125 => 0, 155 => 0], true],
-            'outside the window' => [[65 => 30000, 95 => 0], false],
-            'older than the window' => [[65 => 0, 110 => 30000], false],
+            'before the settle time' => [[65 => 30000, 95 => 0], false],
         ] as $case => [$checks, $banned]) {
             [$user, $a, $b] = $this->startHandoff('twice-' . crc32($case));
             foreach ($checks as $at => $idle) {
@@ -1542,7 +2015,7 @@ class DeviceBanTest extends TestCase
 
     public function test_handoff_check_reads_only_answers_that_arrived_together(): void
     {
-        foreach ([[5, true], [5.1, false]] as $index => [$gap, $together]) {
+        foreach ([[0, true], [4.5, true], [4.501, false]] as $index => [$gap, $together]) {
             [$user, $a, $b] = $this->startHandoff("together-{$index}");
             foreach ([65, 95] as $at) {
                 $this->checkHandoff($user, $at, [[$a, ['192.0.2.1'], ['192.0.2.1']]]);
@@ -1584,12 +2057,12 @@ class DeviceBanTest extends TestCase
             ['192.0.2.1'], [['ip' => '192.0.2.1']], [['idle_ms' => 0]], [['ip' => 'x', 'idle_ms' => 0]],
             [['ip' => '192.0.2.1', 'idle_ms' => -1]], [['ip' => '192.0.2.1', 'idle_ms' => 'x']], 'x', null,
         ] as $active) {
-            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => [[
+            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => [[
                 'id' => $id, 'user_id' => $user->id, 'sequence' => 2, 'ips' => ['192.0.2.1'], 'active' => $active, 'live' => [],
             ]]])->assertStatus(422);
         }
         foreach ([null, 'x', ['x'], [['192.0.2.1']], [1]] as $live) {
-            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => [[
+            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => [[
                 'id' => $id, 'user_id' => $user->id, 'sequence' => 2, 'ips' => ['192.0.2.1'], 'active' => [], 'live' => $live,
             ]]])->assertStatus(422);
         }
@@ -1608,8 +2081,8 @@ class DeviceBanTest extends TestCase
         $answer = fn (User $of, int $sequence, array $change = []) => $change + [
             'id' => $this->handoffState($of)['id'], 'user_id' => $of->id, 'sequence' => $sequence, 'ips' => [], 'active' => [], 'live' => [],
         ];
-        $send = fn (array ...$answers) => $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => $answers]);
-        $seen = fn (User $of) => $this->handoffState($of)['answers'][$a->id]['at'] ?? null;
+        $send = fn (array ...$answers) => $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => $answers]);
+        $seen = fn (User $of) => $this->handoffState($of)['answered'][$a->id] ?? null;
         $ips = fn (int $count) => array_map(fn ($i) => '10.' . intdiv($i, 65536) . '.' . (intdiv($i, 256) % 256) . '.' . ($i % 256), range(0, $count - 1));
         $sequence = 1000;
         foreach ([
@@ -1627,17 +2100,20 @@ class DeviceBanTest extends TestCase
         }
         // A whole request that makes no sense is still rejected.
         $send($answer($user, ++$sequence, ['ips' => 'x']))->assertStatus(422);
-        $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => ['x', null, 1]])->assertStatus(422);
+        $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => ['x', null, 1]])->assertStatus(422);
         foreach ([[], 'x', null, array_fill(0, 129, $answer($other, ++$sequence))] as $answers) {
-            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_ms' => now()->getTimestampMs(), 'answers' => $answers])->assertStatus(422);
+            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => $answers])->assertStatus(422);
+        }
+        foreach ([null, -1, 'x', [1]] as $error) {
+            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => $error, 'sampled_ms' => 1, 'answers' => [$answer($other, ++$sequence)]])->assertStatus(422);
         }
         foreach ([null, 0, -1, 'x', [1]] as $sampled) {
-            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_ms' => $sampled, 'answers' => [$answer($other, ++$sequence)]])->assertStatus(422);
+            $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => $sampled, 'answers' => [$answer($other, ++$sequence)]])->assertStatus(422);
         }
         // An element that is not an object is left out as well.
         $this->travel(1)->seconds();
         $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + [
-            'sampled_ms' => now()->getTimestampMs(),
+            'sampled_ms' => now()->getTimestampMs(), 'sampled_error_ms' => 0,
             'answers' => ['x', $answer($other, ++$sequence, ['ips' => ['192.0.2.7']])],
         ])->assertOk();
         $this->assertSame(now()->getTimestampMs(), $seen($other));
@@ -1676,9 +2152,9 @@ class DeviceBanTest extends TestCase
         $both = [[$a, ['192.0.2.1'], ['192.0.2.1']], [$b, ['198.51.100.2'], ['198.51.100.2']]];
         $this->checkHandoff($user, 65, $both);
         $this->admitHandoff($b, $user, '198.51.100.2', ['198.51.100.2']);
-        $this->assertSame(0, $this->handoffState($user)['strike_at']);
+        $this->assertSame([], $this->handoffState($user)['checks']);
         $this->checkHandoff($user, 30, $both);
-        $this->assertSame(0, $this->handoffState($user)['strike_at']);
+        $this->assertSame([], $this->handoffState($user)['checks']);
         $this->assertSame([], $this->handoffBans($a));
     }
 
@@ -2309,14 +2785,15 @@ class DeviceBanTest extends TestCase
 
     /**
      * @param array $active IPs that just sent uplink, or IP => milliseconds since they did
-     * @param float $late seconds since the node sampled
+     * @param float $late seconds since the node sampled, at the earliest
+     * @param float $error seconds that it can have been later
      */
-    private function answerHandoff(Server $node, User $user, string $check, int $sequence, array $ips, array $active, array $live = [], float $late = 0): void
+    private function answerHandoff(Server $node, User $user, string $check, int $sequence, array $ips, array $active, array $live = [], float $late = 0, float $error = 0): void
     {
         $sampled = now()->getTimestampMs() - (int) round($late * 1000);
         $active = array_is_list($active) ? array_fill_keys($active, 0) : $active;
         $active = array_map(fn ($ip, $idle) => ['ip' => $ip, 'idle_ms' => $idle], array_keys($active), $active);
-        $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['sampled_ms' => $sampled, 'answers' => [[
+        $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['sampled_error_ms' => (int) round($error * 1000), 'sampled_ms' => $sampled, 'answers' => [[
             'id' => $check, 'user_id' => $user->id, 'sequence' => $sequence, 'ips' => $ips, 'active' => $active, 'live' => $live,
         ]]])->assertOk();
     }

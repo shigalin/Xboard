@@ -955,8 +955,10 @@ LUA;
     /**
      * Apply one user's probe with the same per-user fence as periodic reports.
      * A probe must not supersede the rest of an older in-flight node snapshot.
+     *
+     * @param int $age milliseconds since the node read its connections
      */
-    public function applyDeviceProbe(int $nodeId, int $userId, array $ips, int $sequence): bool
+    public function applyDeviceProbe(int $nodeId, int $userId, array $ips, int $sequence, int $age = 0): bool
     {
         $prefix = (string) config('database.redis.options.prefix', '');
         $userSequenceKey = self::USER_SEQUENCE_PREFIX . $nodeId . ':';
@@ -973,7 +975,7 @@ LUA;
             (string) $sequence,
             (string) self::TTL,
             (string) self::TOUCH_TTL,
-            (string) time(),
+            (string) (int) floor(microtime(true) - $age / 1000),
             json_encode((object) [$userId => $ips], JSON_THROW_ON_ERROR),
             'probe'
         );
