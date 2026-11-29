@@ -25,6 +25,7 @@ class ServerRoute
             $route->get('alivelist', [UniProxyController::class, 'alivelist']);
             $route->get('devices', [UniProxyController::class, 'devices']);
             $route->match(['GET', 'POST'], 'device-bans', [ServerController::class, 'deviceBans']);
+            $route->match(['GET', 'POST'], 'device-handoff', [ServerController::class, 'deviceHandoff']);
             $route->post('status', [UniProxyController::class, 'status']);
         });
 

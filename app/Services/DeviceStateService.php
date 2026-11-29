@@ -118,8 +118,14 @@ end
 
 local current = redis.call('GET', sequenceKey)
 local sequenced = incoming ~= '0'
-if (not sequenced and current) or
-   (sequenced and current ~= incoming and redis.call('GET', reportTypeKey) == '1') then
+if ARGV[13] == 'probe' then
+    -- A probe owns only its user. A newer full report may already be deleting
+    -- absent users and must not have its result reversed by an older probe.
+    if current and not decimalGreater(incoming, current) then
+        return {0}
+    end
+elseif (not sequenced and current) or
+       (sequenced and current ~= incoming and redis.call('GET', reportTypeKey) == '1') then
     return {0}
 end
 
@@ -932,6 +938,52 @@ LUA;
         return $result;
     }
 
+    /** Fresh admission IPs for one user, retaining their reporting node. */
+    public function getDeviceSources(int $userId, int $banDeadline): array
+    {
+        $nodes = [];
+        $now = time();
+        foreach (Redis::hgetall(self::PREFIX . $userId) as $field => $timestamp) {
+            if ($now - (int) $timestamp <= self::TTL && (int) $timestamp * 1000 >= $banDeadline) {
+                [$nodeId, $ip] = explode(':', $field, 2);
+                $nodes[(int) $nodeId][] = $ip;
+            }
+        }
+        return $nodes;
+    }
+
+    /**
+     * Apply one user's probe with the same per-user fence as periodic reports.
+     * A probe must not supersede the rest of an older in-flight node snapshot.
+     */
+    public function applyDeviceProbe(int $nodeId, int $userId, array $ips, int $sequence): bool
+    {
+        $prefix = (string) config('database.redis.options.prefix', '');
+        $userSequenceKey = self::USER_SEQUENCE_PREFIX . $nodeId . ':';
+        $result = Redis::eval(
+            self::SYNC_NODE_BATCH_LUA,
+            0,
+            $prefix . self::SEQUENCE_PREFIX . $nodeId,
+            $prefix . self::REPORT_TYPE_PREFIX . $nodeId,
+            $prefix . $userSequenceKey,
+            $prefix . self::USER_TOUCH_PREFIX,
+            $prefix . self::INDEX_PREFIX . $nodeId,
+            $prefix . self::PREFIX,
+            "{$nodeId}:",
+            (string) $sequence,
+            (string) self::TTL,
+            (string) self::TOUCH_TTL,
+            (string) time(),
+            json_encode((object) [$userId => $ips], JSON_THROW_ON_ERROR),
+            'probe'
+        );
+        if (!is_array($result) || (int) ($result[0] ?? 0) !== 1) {
+            return false;
+        }
+        $this->queueUpdates(array_map('intval', array_slice($result, 1)));
+        return (string) Redis::get($userSequenceKey . $userId) === (string) $sequence;
+    }
+
     /** Read current online IPs without changing device state or its TTL. */
     public function getOnlineIPs(int $userId): array
     {
@@ -960,7 +1012,7 @@ LUA;
     /**
      * Strip port from IP address: "1.2.3.4:12345" → "1.2.3.4", "[::1]:443" → "::1"
      */
-    private static function normalizeIP(string $ip): string
+    public static function normalizeIP(string $ip): string
     {
         // [IPv6]:port
         if (preg_match('/^\[(.+)\]:\d+$/', $ip, $m)) {

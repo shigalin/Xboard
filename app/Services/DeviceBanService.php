@@ -11,10 +11,13 @@ use Illuminate\Support\Facades\Redis;
 class DeviceBanService
 {
     private const KEY = 'device:bans';
+    private const DURATION_MS = 300000;
+    public const LEGACY_DURATION_MS = 180000;
 
     private const START_BAN = <<<'LUA'
         local now = tonumber(ARGV[3])
-        local deadline = now + 180000
+        local duration = tonumber(ARGV[4])
+        local deadline = now + duration
         local proposed = tonumber(ARGV[2])
         if proposed > 0 then
             deadline = math.min(deadline, proposed)
@@ -23,15 +26,38 @@ class DeviceBanService
             return 0
         end
         local existing = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[1]))
-        if existing and (existing > now or (proposed > 0 and proposed - 180000 < existing)) then
+        if existing and (existing > now or (proposed > 0 and proposed - tonumber(ARGV[5]) < existing)) then
             return 0
         end
         -- Retain expired deadlines until older online-IP reports have aged out.
         redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 300000)
         redis.call('ZADD', KEYS[1], deadline, ARGV[1])
-        redis.call('PEXPIRE', KEYS[1], 480000)
+        redis.call('PEXPIRE', KEYS[1], duration + 300000)
         return deadline
         LUA;
+
+    public function activeDeadline(int $userId): ?int
+    {
+        $deadline = (int) Redis::zscore(self::KEY, $userId);
+        return $deadline > (int) floor(microtime(true) * 1000) ? $deadline : null;
+    }
+
+    /** Only IPs observed at or after $since, in Unix milliseconds, are returned. */
+    public function getAdmissionSources(int $userId, int $since = 0): array
+    {
+        $deadline = max($since, (int) Redis::zscore(self::KEY, $userId));
+        return app(DeviceStateService::class)->getDeviceSources($userId, $deadline);
+    }
+
+    public function banConfirmedDevices(int $userId, int $nodeId, int $limit, array $ips): void
+    {
+        $ips = array_values(array_unique($ips));
+        $this->publishNewBans([$userId => 0], 'panel', $nodeId, [$userId => [
+            'device_limit' => $limit,
+            'device_count' => DeviceStateService::countDevices($ips),
+            'ips' => $ips,
+        ]]);
+    }
 
     public function activeBans(Server $node): array
     {
@@ -39,7 +65,8 @@ class DeviceBanService
         $active = Redis::zrangebyscore(self::KEY, '(' . $now, '+inf', ['withscores' => true]);
         $users = ServerService::getAvailableUsers($node, array_keys($active));
 
-        return array_map('intval', array_intersect_key($active, $users->keyBy('id')->all()));
+        return array_map('intval', array_intersect_key($active, $users->keyBy('id')->all()))
+            + app(DeviceHandoffService::class)->disconnects($node->id);
     }
 
     private function getAdmissionIPs(array $userIds): array
@@ -80,12 +107,12 @@ class DeviceBanService
         return Redis::zrangebyscore(self::KEY, '-inf', '+inf', ['withscores' => true]);
     }
 
-    public function reportBans(Server $node, array $reports): void
+    public function reportBans(Server $node, array $reports, int $reportedDuration = self::LEGACY_DURATION_MS): void
     {
         $reports = array_filter(array_map('intval', $reports), static fn (int $until) => $until > 0);
         $eligible = ServerService::getAvailableUsers($node, array_keys($reports))
             ->where('device_limit', '>', 0)->keyBy('id')->all();
-        $this->publishNewBans(array_intersect_key($reports, $eligible), 'node', (int) $node->id);
+        $this->publishNewBans(array_intersect_key($reports, $eligible), 'node', (int) $node->id, [], $reportedDuration);
     }
 
     public function checkReportedDevices(Server|int $node, array $alive, array $affectedUserIds): void
@@ -94,12 +121,20 @@ class DeviceBanService
             array_intersect_key($alive, array_fill_keys($affectedUserIds, true)),
             static fn ($ips) => is_array($ips) && $ips !== []
         );
+        $nodeId = $node instanceof Server ? $node->id : $node;
+        try {
+            app(DeviceHandoffService::class)->forgetOrigin((int) $nodeId, array_values(array_diff($affectedUserIds, array_keys($reported))));
+        } catch (\Throwable $error) {
+            BestEffortLog::write('warning', 'Could not record IPs a node stopped reporting', [
+                'node_id' => $nodeId,
+                'error' => $error::class,
+            ]);
+        }
         if ($reported === []) {
             return;
         }
 
         $userIds = array_keys($reported);
-        $nodeId = $node instanceof Server ? $node->id : $node;
         try {
             $node = is_int($node) ? Server::find($node) : $node;
             if ($node === null) {
@@ -113,6 +148,15 @@ class DeviceBanService
             foreach ($this->getAdmissionIPs(array_keys($limits)) as $id => $ips) {
                 $count = DeviceStateService::countDevices($ips);
                 if ($count > $limits[$id]) {
+                    $sources = $this->getAdmissionSources($id);
+                    if (DeviceStateService::countDevices(array_merge([], ...array_values($sources))) <= $limits[$id]) {
+                        continue;
+                    }
+                    $localCounts = array_map(DeviceStateService::countDevices(...), $sources);
+                    if (max($localCounts) <= $limits[$id]
+                        && app(DeviceHandoffService::class)->reviewReported($id, (int) $nodeId, $sources)) {
+                        continue;
+                    }
                     $overLimit[$id] = 0;
                     // The IPs counted: fresh reports from every node, merged.
                     $details[$id] = [
@@ -185,13 +229,13 @@ class DeviceBanService
      * @param array<int, int> $reports user ID => proposed deadline, 0 for the default
      * @param array<int, array<string, mixed>> $details extra log context per user
      */
-    private function publishNewBans(array $reports, string $source, int $nodeId, array $details = []): void
+    private function publishNewBans(array $reports, string $source, int $nodeId, array $details = [], int $reportedDuration = self::DURATION_MS): void
     {
         $newBans = [];
         foreach ($reports as $id => $until) {
             // Use the panel clock for both ban deadlines and IP observations.
             $now = (int) floor(microtime(true) * 1000);
-            $deadline = (int) Redis::eval(self::START_BAN, 1, self::KEY, $id, $until, $now);
+            $deadline = (int) Redis::eval(self::START_BAN, 1, self::KEY, $id, $until, $now, self::DURATION_MS, $reportedDuration);
             if ($deadline > 0) {
                 $newBans[$id] = $deadline;
                 BestEffortLog::write('warning', '[DeviceBan] Device ban started', [

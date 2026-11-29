@@ -7,6 +7,7 @@ use App\Models\ServerMachine;
 use App\Models\ServerRoute;
 use App\Models\User;
 use App\Services\Plugin\HookManager;
+use App\Support\BestEffortLog;
 use App\Utils\CacheKey;
 use App\Utils\Helper;
 use Illuminate\Support\Facades\Cache;
@@ -148,6 +149,16 @@ class ServerService
         Cache::put(CacheKey::get("SERVER_{$nodeType}_LAST_PUSH_AT", $nodeId), time(), 3600);
 
         (new UserService())->trafficFetch($node, $node->type, $data);
+
+        try {
+            app(DeviceHandoffService::class)->observeTraffic($node, $data);
+        } catch (\Throwable $error) {
+            // The traffic is already accepted. A failed response would make the node resend it.
+            BestEffortLog::write('warning', 'Device handoff check failed after accepting traffic', [
+                'node_id' => $nodeId,
+                'error' => $error::class,
+            ]);
+        }
     }
 
     /**

@@ -1,0 +1,626 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\Server;
+use App\Support\BestEffortLog;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Redis;
+use Illuminate\Support\Str;
+
+class DeviceHandoffService
+{
+    private const WAIT_MS = 2000;
+    private const REVIEW_MS = 30000;
+    private const EVIDENCE_MS = 5000;
+    private const STATE_TTL = 600;
+    private const RESERVATION_MS = self::REVIEW_MS;
+    // Longest interval between a handoff node's regular check polls.
+    private const POLL_MS = 30000;
+    private const ANSWER_WAIT_MS = 1000;
+    // A legacy node's reports mean an open connection, not a device in use.
+    // Uplink seen this soon after the conflict may predate the IP change.
+    private const UPLINK_SETTLE_MS = 15000;
+    // How recently a handoff node's IP must have been active to count together
+    // with a legacy node's uplink.
+    private const ACTIVE_MS = 120000;
+    // Longer than a dead idle connection stays open on a legacy node: 975
+    // seconds with sing-box's TCP keepalive, plus a 120-second report interval.
+    private const RESIDUAL_MS = 1200000;
+    // How long a legacy node drops the user, so that one of its reports (a
+    // 10-second sample, then up to 30 seconds) shows the IP gone. A REST-only
+    // node first needs up to 60 seconds to poll its device bans.
+    private const DISCONNECT_MS = 60000;
+    private const DISCONNECT_REST_MS = 120000;
+    private const DISCONNECT_RETRY_MS = 60000;
+    private const DISCONNECT_TRIES = 3;
+
+    public function rememberCapability(int $nodeId, bool $supported): void
+    {
+        $key = $this->capability($nodeId);
+        if ($supported) {
+            Redis::setex($key, self::STATE_TTL, '1');
+        } else {
+            Redis::del($key);
+        }
+    }
+
+    /**
+     * The incoming node supplies its live IPs, replacing only its own entry
+     * from the panel snapshot. One candidate can hold an account's extra slot,
+     * on any of its handoff nodes: an IP and, because an IPv4 and an IPv6
+     * address count as one device, one address of the other family.
+     */
+    public function admit(Server $node, int $userId, string $ip, array $local): array
+    {
+        $user = ServerService::getAvailableUsers($node, [$userId])->first();
+        if (!$user) {
+            return ['decision' => 'deny'];
+        }
+        $this->rememberCapability($node->id, true);
+        $limit = (int) $user->device_limit;
+        $local = array_values(array_unique(array_map(DeviceStateService::normalizeIP(...), [...$local, $ip])));
+        $ip = DeviceStateService::normalizeIP($ip);
+
+        return $this->locked($userId, function () use ($node, $userId, $limit, $ip, $local) {
+            $bans = app(DeviceBanService::class);
+            if (($until = $bans->activeDeadline($userId)) !== null) {
+                return ['decision' => 'deny', 'ban_until' => $until];
+            }
+            if ($limit <= 0) {
+                return ['decision' => 'allow'];
+            }
+            if (DeviceStateService::countDevices($local) > $limit) {
+                return ['decision' => 'deny'];
+            }
+
+            $reported = $bans->getAdmissionSources($userId);
+            $sources = $reported;
+            $sources[$node->id] = $local;
+            $state = $this->load($userId);
+            $now = self::now();
+            $count = self::count($sources);
+            $missing = $state ? $this->missingLegacy($state, $reported, $now) : [];
+            $extra = $this->candidate($state, $sources, $now);
+            if ($extra && $missing === [] && !in_array($ip, self::slot($extra), true)
+                && self::online(self::slot($extra), $reported) && self::count($reported) <= $limit) {
+                // The earlier move is complete: its IP is online and the IPs it
+                // replaced are gone. Do not wait for an answer to notice it.
+                $this->forget($userId, $state);
+                $state = $extra = null;
+            }
+            if ($extra && !in_array($ip, self::slot($extra), true)) {
+                // An earlier candidate can be in flight before its first report.
+                $sources[$extra['node']] = [...($sources[$extra['node']] ?? []), ...self::slot($extra)];
+                if (self::companion($extra, $node->id, $ip, $sources, $reported)) {
+                    $state['candidate']['also'] = $extra['also'] = $ip;
+                    $count = self::count($sources);
+                }
+            }
+            if ($extra && !in_array($ip, self::slot($extra), true)) {
+                return ['decision' => self::count($sources) <= $limit ? 'allow' : 'deny'];
+            }
+            if ($count > $limit + 1 && $count > self::count($reported)) {
+                // Other IPs already use the extra slot. Refuse without taking a
+                // reservation, which would lock out the devices already online,
+                // and ask the reporting nodes whether the slot is still in use.
+                if (!$extra && (!$state || $now - $state['woken_at'] >= self::WAIT_MS)) {
+                    $state ??= $this->newState($reported, $node->id, $now);
+                    $state['woken_at'] = $now;
+                    $this->save($userId, $state, $reported, true);
+                }
+                return ['decision' => 'deny'];
+            }
+            $conflict = $count > $limit;
+            if (!$conflict && !$state) {
+                return ['decision' => 'allow'];
+            }
+
+            if ($extra) {
+                // The same IP on another node: the first can still be connecting.
+                $sources[$extra['node']] ??= [];
+            }
+            $wake = !$extra;
+            if (!$extra) {
+                // A new candidate does not restart an unresolved conflict.
+                $previous = $state && ($missing !== [] || self::count($reported) > $limit) ? $state : [];
+                $state = array_replace(
+                    $this->newState($state['sources'] ?? $sources, $node->id, $now),
+                    ['origin' => $reported],
+                    array_intersect_key($previous, ['conflict_at' => 1, 'origin' => 1, 'uplink' => 1, 'active' => 1, 'disconnects' => 1])
+                );
+                $state['candidate'] = [
+                    'node' => $node->id, 'ip' => $ip, 'also' => null,
+                    'allow_at' => $conflict ? $now + self::WAIT_MS : $now,
+                    'reserve_until' => $now + self::WAIT_MS + self::RESERVATION_MS,
+                ];
+            }
+            $this->save($userId, $state, $sources, $wake);
+            if (!$conflict || $now >= $state['candidate']['allow_at']) {
+                return ['decision' => 'allow'];
+            }
+            return ['decision' => 'wait', 'remaining_ms' => $state['candidate']['allow_at'] - $now];
+        }) ?: ['decision' => 'wait', 'remaining_ms' => 100];
+    }
+
+    /**
+     * Periodic reports can be the first place a cross-node conflict is seen.
+     * Returns false when a node using the old API reports an IP that was not
+     * already there when the conflict began: its combined count is enforced as
+     * before. An IP it merely keeps reporting can be a dead connection left by
+     * a move to a handoff node, so observeTraffic() and answer() decide that.
+     */
+    public function reviewReported(int $userId, int $nodeId, array $sources): bool
+    {
+        if (!$this->allCapable([$nodeId])) {
+            $state = $this->load($userId);
+            return $state && array_diff($sources[$nodeId] ?? [], $state['origin'][$nodeId] ?? []) === [];
+        }
+        $reviewed = false;
+        $this->locked($userId, function () use ($userId, $nodeId, $sources, &$reviewed) {
+            $reviewed = true;
+            $state = $this->load($userId);
+            if (!$state || array_diff_key($sources, $state['sources']) !== []) {
+                $now = self::now();
+                $state ??= $this->newState($sources, $nodeId, $now);
+                if ($candidate = $this->candidate($state, $sources, $now)) {
+                    $sources[$candidate['node']] ??= [];
+                }
+                $this->save($userId, $state, $sources, true);
+            }
+        });
+        if (!$reviewed) {
+            // This can run on the WebSocket event loop, so do not wait for the
+            // lock. The next report checks again even if the IPs are unchanged.
+            app(DeviceStateService::class)->retryDeviceCheck([$userId]);
+        }
+        return true;
+    }
+
+    public function checks(int $nodeId): array
+    {
+        $this->rememberCapability($nodeId, true);
+        $key = $this->index($nodeId);
+        $now = self::now();
+        Redis::zremrangebyscore($key, '-inf', $now);
+        $checks = [];
+        foreach (Redis::zrange($key, 0, 127) as $id) {
+            $state = $this->load((int) $id);
+            if ($state && isset($state['sources'][$nodeId])) {
+                if ($state['notify'] === $nodeId && $state['review_until'] > $now) {
+                    $round = $now >= $state['started_at'] + 17000 ? 2 : (int) ($now >= $state['started_at'] + 7000);
+                    if ($round > $state['retry_round']) {
+                        $this->retry((int) $id, $state['id'], $round);
+                    }
+                }
+                $checks[] = [
+                    'id' => $state['id'], 'user_id' => (int) $id,
+                    'age_ms' => $now - $state['started_at'],
+                    'review_ms' => max(0, $state['review_until'] - $now),
+                ];
+            }
+        }
+        return $checks;
+    }
+
+    /**
+     * Process a node's answers, retrying the users whose lock is held. Returns
+     * false if some are still unprocessed when the shared wait budget runs out.
+     */
+    public function answers(Server $node, array $answers): bool
+    {
+        $deadline = hrtime(true) + self::ANSWER_WAIT_MS * 1000000;
+        while (true) {
+            $answers = array_filter($answers, fn (array $answer) => !$this->answer(
+                $node, $answer['user_id'], $answer['id'], $answer['sequence'], $answer['ips'], $answer['active']
+            ));
+            if ($answers === []) {
+                return true;
+            }
+            if (hrtime(true) >= $deadline) {
+                return false;
+            }
+            usleep(20000);
+        }
+    }
+
+    /** Returns false only when another request holds the user's lock. */
+    private function answer(Server $node, int $userId, string $id, int $sequence, array $ips, array $active): bool
+    {
+        $processed = false;
+        $this->locked($userId, function () use ($node, $userId, $id, $sequence, $ips, $active, &$processed) {
+            $processed = true;
+            $state = $this->load($userId);
+            if (!$state || $state['id'] !== $id || !isset($state['sources'][$node->id])) {
+                return;
+            }
+            $user = ServerService::getAvailableUsers($node, [$userId])->first();
+            if (!$user || (int) $user->device_limit <= 0) {
+                return;
+            }
+            $bans = app(DeviceBanService::class);
+            if ($bans->activeDeadline($userId) !== null) {
+                $this->forget($userId, $state);
+                return;
+            }
+
+            // Commit this one user's live set through the regular sequence fence.
+            // In particular, an older in-flight full report cannot restore it.
+            $devices = app(DeviceStateService::class);
+            if (!$devices->applyDeviceProbe($node->id, $userId, $ips, $sequence)) {
+                return;
+            }
+            $now = self::now();
+            $active = array_intersect(
+                array_map(DeviceStateService::normalizeIP(...), $active),
+                array_map(DeviceStateService::normalizeIP(...), $ips)
+            );
+            $state['answers'][$node->id] = ['at' => $now, 'ips' => array_values($active)];
+            $state['active'] = array_fill_keys($active, $now)
+                + array_filter($state['active'], static fn ($at) => $at >= $now - self::ACTIVE_MS);
+
+            $sources = $bans->getAdmissionSources($userId);
+            $proven = [];
+            foreach ($state['answers'] as $nodeId => $answer) {
+                if ($answer['at'] >= $now - self::EVIDENCE_MS) {
+                    array_push($proven, ...array_intersect($answer['ips'], $sources[$nodeId] ?? []));
+                }
+            }
+
+            $limit = (int) $user->device_limit;
+            $proven = self::withSlot($proven, $state['candidate'], $sources);
+            $count = DeviceStateService::countDevices($proven);
+            if ($count > $limit) {
+                $bans->banConfirmedDevices($userId, $state['notify'], $limit, $proven);
+                $this->forget($userId, $state);
+                return;
+            }
+
+            // Past the residual time, an IP a legacy node still reports is in use.
+            // Only observations from after that time count.
+            $residual = $state['conflict_at'] + self::RESIDUAL_MS;
+            if ($now >= $residual) {
+                $recent = $bans->getAdmissionSources($userId, $residual);
+                if (self::count($recent) > $limit && !$this->allCapable(array_keys($recent))) {
+                    $bans->banConfirmedDevices($userId, $state['notify'], $limit, array_merge(...array_values($recent)));
+                    $this->forget($userId, $state);
+                    return;
+                }
+            }
+
+            $missing = $this->missingLegacy($state, $sources, $now);
+            $candidate = $this->candidate($state, $sources, $now);
+            if ($candidate && !self::online(self::slot($candidate), $sources)) {
+                // An empty reply from B can precede the authorized connection.
+                $sources[$candidate['node']] ??= [];
+            } elseif ($missing === [] && self::count($sources) <= $limit) {
+                $this->forget($userId, $state);
+                return;
+            }
+            $state['candidate'] = $candidate;
+            if ($now >= $state['review_until']) {
+                // Regular polls are up to POLL_MS apart, too far for two nodes'
+                // evidence to overlap. Start the next round after every node,
+                // including REST-only ones, has polled (age_ms is negative until
+                // then), so their five- and fifteen-second checks coincide.
+                $state['started_at'] = $now + self::POLL_MS;
+                $state['review_until'] = $state['started_at'] + self::WAIT_MS + self::REVIEW_MS;
+                $state['retry_round'] = 0;
+            }
+            $state['disconnects'] = $this->disconnectLegacy($userId, $state, $sources, $limit, $now);
+            $this->save($userId, $state, $sources, false);
+        });
+        return $processed;
+    }
+
+    /**
+     * Have legacy nodes drop the user briefly once a newcomer is in use. A dead
+     * connection disappears for good. A device still in use returns, and its IP
+     * is then a new conflict (see forgetOrigin). Only nodes holding a single
+     * device that predates the conflict are asked, all of them together because
+     * one device can be connected to several nodes.
+     *
+     * @return array<int, array{until: int, tries: int}> the state's disconnects
+     */
+    private function disconnectLegacy(int $userId, array $state, array $sources, int $limit, int $now): array
+    {
+        $disconnects = $state['disconnects'];
+        $legacy = array_filter($sources, fn (array $ips, int $nodeId) => DeviceStateService::countDevices($ips) === 1
+            && array_diff($ips, $state['origin'][$nodeId] ?? []) === []
+            && !$this->allCapable([$nodeId]), ARRAY_FILTER_USE_BOTH);
+        $others = array_diff_key($sources, $legacy);
+        if ($legacy === [] || self::count($sources) <= $limit || self::count($others) > $limit) {
+            return $disconnects;
+        }
+        $active = array_filter(
+            array_diff(array_merge([], ...array_values($others)), ...array_values($legacy)),
+            static fn ($ip) => ($state['active'][$ip] ?? 0) >= $now - self::ACTIVE_MS
+        );
+        if ($active === []) {
+            return $disconnects;
+        }
+        foreach (array_keys($legacy) as $nodeId) {
+            $last = $disconnects[$nodeId] ?? ['until' => 0, 'tries' => 0];
+            if ($last['tries'] >= self::DISCONNECT_TRIES || $now < $last['until'] + self::DISCONNECT_RETRY_MS) {
+                continue;
+            }
+            $online = NodeSyncService::isNodeOnline($nodeId);
+            $until = $now + ($online ? self::DISCONNECT_MS : self::DISCONNECT_REST_MS);
+            $disconnects[$nodeId] = ['until' => $until, 'tries' => $last['tries'] + 1];
+            Redis::zadd($this->disconnectKey($nodeId), $until, $userId);
+            Redis::expire($this->disconnectKey($nodeId), self::STATE_TTL);
+            if ($online) {
+                NodeSyncService::push($nodeId, 'sync.devices', ['device_bans' => (object) [$userId => $until]]);
+            }
+            BestEffortLog::write('info', '[DeviceHandoff] Legacy node asked to drop a user', [
+                'user_id' => $userId, 'node_id' => $nodeId, 'until_ms' => $until, 'ips' => $legacy[$nodeId],
+            ]);
+        }
+        return $disconnects;
+    }
+
+    /**
+     * Disconnects in effect on this node only. They use the node's ban format
+     * but are not account bans.
+     *
+     * @return array<int, int> user ID => end, in Unix milliseconds
+     */
+    public function disconnects(int $nodeId): array
+    {
+        $key = $this->disconnectKey($nodeId);
+        Redis::zremrangebyscore($key, '-inf', self::now());
+        return array_map('intval', Redis::zrange($key, 0, -1, ['withscores' => true]));
+    }
+
+    /**
+     * Users whose IPs a legacy node stopped reporting. If one of those IPs
+     * returns, it is a new conflict rather than a leftover connection.
+     */
+    public function forgetOrigin(int $nodeId, array $userIds): void
+    {
+        if ($userIds === [] || $this->allCapable([$nodeId])) {
+            return;
+        }
+        $tracked = Redis::zrangebyscore($this->index($nodeId), '(' . self::now(), '+inf');
+        foreach (array_intersect($tracked, $userIds) as $id) {
+            $this->locked((int) $id, function () use ($nodeId, $id) {
+                $state = $this->load((int) $id);
+                if ($state && ($state['origin'][$nodeId] ?? []) !== []) {
+                    $state['origin'][$nodeId] = [];
+                    $this->save((int) $id, $state, $state['sources'], false);
+                }
+            });
+        }
+    }
+
+    /**
+     * A legacy node cannot answer checks, but a device that moved away sends no
+     * more uplink through it. Continued uplink there, while another reported IP
+     * is active on a handoff node, shows two devices in use. Traffic is per user
+     * rather than per IP, so it proves one device on the legacy node.
+     *
+     * @param array<int, array{0: int|float|string, 1: int|float|string}> $traffic user ID => [uplink, downlink], raw bytes
+     */
+    public function observeTraffic(Server $node, array $traffic): void
+    {
+        $traffic = array_filter($traffic, static fn (array $bytes) => $bytes[0] > 0);
+        if ($traffic === [] || $this->allCapable([$node->id])) {
+            return;
+        }
+        foreach (Redis::zrangebyscore($this->index($node->id), '(' . self::now(), '+inf') as $id) {
+            if (isset($traffic[$id])) {
+                $this->locked((int) $id, fn () => $this->observeUplink($node, (int) $id));
+            }
+        }
+    }
+
+    private function observeUplink(Server $node, int $userId): void
+    {
+        $now = self::now();
+        $state = $this->load($userId);
+        $user = ServerService::getAvailableUsers($node, [$userId])->first();
+        $limit = (int) ($user->device_limit ?? 0);
+        $bans = app(DeviceBanService::class);
+        if (!$state || $limit <= 0 || $now < $state['conflict_at'] + self::UPLINK_SETTLE_MS
+            || $bans->activeDeadline($userId) !== null) {
+            return;
+        }
+        $sources = $bans->getAdmissionSources($userId);
+        if (self::count($sources) <= $limit) {
+            return;
+        }
+        // Traffic accumulates between reports, so the first one can predate the
+        // IP change. It only marks the start of the interval the next one covers.
+        $previous = $state['uplink'][$node->id] ?? 0;
+        $state['uplink'][$node->id] = $now;
+        $interval = max(180000, 3000 * (int) admin_setting('server_push_interval', 60));
+        $legacy = $sources[$node->id] ?? [];
+        if ($previous >= $now - $interval && $legacy !== []) {
+            $proven = [];
+            foreach ($sources as $nodeId => $ips) {
+                if ($nodeId !== $node->id) {
+                    array_push($proven, ...array_filter($ips, static fn ($ip) => ($state['active'][$ip] ?? 0) >= $now - self::ACTIVE_MS));
+                }
+            }
+            $proven = self::withSlot($proven, $state['candidate'], $sources);
+            // The uplink could come from any of the node's IPs, so every one of
+            // them must exceed the limit together with the proven IPs.
+            $counts = array_map(static fn ($ip) => DeviceStateService::countDevices([...$proven, $ip]), $legacy);
+            if (min($counts) > $limit) {
+                $bans->banConfirmedDevices($userId, $node->id, $limit, [...$proven, ...$legacy]);
+                $this->forget($userId, $state);
+                return;
+            }
+        }
+        $this->save($userId, $state, $state['sources'], false);
+    }
+
+    private static function count(array $sources): int
+    {
+        return DeviceStateService::countDevices(array_merge([], ...array_values($sources)));
+    }
+
+    private static function online(array $ips, array $sources): bool
+    {
+        return array_intersect($ips, array_merge([], ...array_values($sources))) !== [];
+    }
+
+    /** The candidate's addresses, which belong to one device. */
+    private static function slot(array $candidate): array
+    {
+        return array_values(array_filter([$candidate['ip'], $candidate['also'] ?? null]));
+    }
+
+    /**
+     * Whether $ip can be the candidate's address of the other family. It must
+     * not raise the count. A node that reports it, or asks for it, while holding
+     * other addresses but not the candidate's shows it is the earlier device's.
+     */
+    private static function companion(array $candidate, int $nodeId, string $ip, array $sources, array $reported): bool
+    {
+        if (count(self::slot($candidate)) > 1 || str_contains($ip, ':') === str_contains($candidate['ip'], ':')) {
+            return false;
+        }
+        $without = array_map(static fn (array $ips) => array_diff($ips, [$ip]), $sources);
+        foreach ($without as $id => $others) {
+            $seen = in_array($ip, $reported[$id] ?? [], true) || ($id === $nodeId && $others !== []);
+            if ($seen && !in_array($candidate['ip'], $others, true)) {
+                return false;
+            }
+        }
+        return self::count($sources) <= self::count($without);
+    }
+
+    /** Uplink from one of the candidate's addresses is uplink from its device, which holds both. */
+    private static function withSlot(array $proven, ?array $candidate, array $sources): array
+    {
+        $slot = $candidate ? array_intersect(self::slot($candidate), array_merge([], ...array_values($sources))) : [];
+        return array_intersect($slot, $proven) === [] ? $proven : array_values(array_unique([...$proven, ...$slot]));
+    }
+
+    private function allCapable(array $nodeIds): bool
+    {
+        $values = Redis::mget(array_map($this->capability(...), $nodeIds));
+        return array_filter($values, static fn ($value) => $value !== '1') === [];
+    }
+
+    /**
+     * The panel can lose a legacy node's records without a report: they expire,
+     * or its WebSocket reconnects. Until the node reports the IPs gone
+     * (forgetOrigin) or the residual time passes, the same IPs can return as
+     * leftovers, so the conflict is not over and the node stays tracked.
+     *
+     * @return array<int, array{}> node ID => no IPs
+     */
+    private function missingLegacy(array $state, array $sources, int $now): array
+    {
+        if ($now >= $state['conflict_at'] + self::RESIDUAL_MS) {
+            return [];
+        }
+        $missing = array_filter(
+            array_diff_key($state['origin'], $sources),
+            fn (array $ips, int $nodeId) => $ips !== [] && !$this->allCapable([$nodeId]),
+            ARRAY_FILTER_USE_BOTH
+        );
+        return array_fill_keys(array_keys($missing), []);
+    }
+
+    private function candidate(?array $state, array $sources, int $now): ?array
+    {
+        $candidate = $state['candidate'] ?? null;
+        if ($candidate && ($candidate['reserve_until'] > $now
+            || self::online(self::slot($candidate), $sources))) {
+            return $candidate;
+        }
+        return null;
+    }
+
+    private function retry(int $userId, string $id, int $round): void
+    {
+        $this->locked($userId, function () use ($userId, $id, $round) {
+            $state = $this->load($userId);
+            if ($state && $state['id'] === $id && $state['retry_round'] < $round && $state['review_until'] > self::now()) {
+                $state['retry_round'] = $round;
+                $this->save($userId, $state, $state['sources'], true, $state['notify']);
+            }
+        });
+    }
+
+    private function newState(array $sources, int $nodeId, int $now): array
+    {
+        return [
+            'id' => (string) Str::uuid(), 'started_at' => $now, 'woken_at' => $now,
+            'review_until' => $now + self::WAIT_MS + self::REVIEW_MS,
+            // When the conflict began, the IPs each node reported then, the last
+            // uplink report of each legacy node and the last activity of each IP.
+            'conflict_at' => $now, 'origin' => $sources, 'uplink' => [], 'active' => [],
+            // Legacy node ID => end of its last disconnect and how many were sent.
+            'disconnects' => [],
+            'sources' => $sources, 'answers' => [], 'candidate' => null, 'notify' => $nodeId, 'retry_round' => 0,
+        ];
+    }
+
+    private function save(int $userId, array $state, array $sources, bool $wake, int $skipNode = 0): void
+    {
+        $now = self::now();
+        $sources += $this->missingLegacy($state, $sources, $now);
+        foreach (array_diff_key($state['sources'], $sources) as $id => $_) {
+            Redis::zrem($this->index($id), $userId);
+        }
+        $state['sources'] = $sources;
+        Redis::setex($this->key($userId), self::STATE_TTL, json_encode($state, JSON_THROW_ON_ERROR));
+        foreach ($sources as $id => $_) {
+            Redis::zadd($this->index($id), $now + self::STATE_TTL * 1000, $userId);
+            Redis::expire($this->index($id), self::STATE_TTL);
+            if ($wake && $id !== $skipNode && NodeSyncService::isNodeOnline($id)) {
+                NodeSyncService::push($id, 'sync.devices', ['device_review' => true]);
+            }
+        }
+    }
+
+    private function forget(int $userId, ?array $state): void
+    {
+        if ($state) {
+            Redis::del($this->key($userId));
+            foreach ($state['sources'] as $id => $_) {
+                Redis::zrem($this->index($id), $userId);
+            }
+        }
+    }
+
+    private function locked(int $userId, callable $callback): mixed
+    {
+        return Cache::store('redis')->lock("device:handoff:lock:{$userId}", 10)->get($callback);
+    }
+
+    private function load(int $userId): ?array
+    {
+        $value = Redis::get($this->key($userId));
+        return $value ? json_decode($value, true, flags: JSON_THROW_ON_ERROR) : null;
+    }
+
+    private function key(int $userId): string
+    {
+        return "device:handoff:user:{$userId}";
+    }
+
+    private function capability(int $nodeId): string
+    {
+        return "device:handoff:capability:{$nodeId}";
+    }
+
+    private function disconnectKey(int $nodeId): string
+    {
+        return "device:handoff:disconnect:{$nodeId}";
+    }
+
+    private function index(int $nodeId): string
+    {
+        return "device:handoff:node:{$nodeId}";
+    }
+
+    private static function now(): int
+    {
+        return now()->getTimestampMs();
+    }
+}

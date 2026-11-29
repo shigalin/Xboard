@@ -171,6 +171,108 @@ return [
    - Fraud detection
    - Improved encryption
 
+## Cross-node IP changes
+
+Nodes and the panel negotiate device handoff support during the handshake.
+When the local IP count fits the limit but a panel snapshot contains a conflicting
+IP, the incoming node requests a handoff. The panel allows at most one additional
+IP per account two seconds after the request if the conflict is still unresolved.
+The slot belongs to the IP, not the node: the same new IP shares one two-second wait
+on every handoff node and keeps the slot while any node reports it, so one device can
+use several nodes after changing networks. An IPv4 and an IPv6 address count as one
+device, so the slot also takes one address of the other family if that does not raise
+the count. An address is not taken if a node reports it, or asks for it, while holding
+other addresses of the account but not the newcomer's, because it is then the earlier
+device's. An earlier device's address that no node has reported, requested on a node
+where that device has no connection, cannot be told apart and is taken. Uplink from
+either address of the slot counts as uplink from the newcomer, so using only one of
+them does not hide sharing. A cleared old IP frees an ordinary slot
+immediately. The newcomer takes
+precedence: once admitted, new connections from the earlier IP are denied without
+a ban. Its existing connections stay open, except on a legacy node (see below). An IP that would raise the count
+more than one above the limit is denied without a reservation, and the panel wakes
+the reporting nodes, at most once every two seconds, to clear stale IPs. Once the
+newcomer's IP is reported and the count fits the limit, the move is complete and
+the next IP change can start without waiting for a node to answer a check.
+
+A node sends one request for connections that ask the same question (user, IP and
+the node's other local IPs) and gives them all the answer. A connection that
+closes does not cancel the request for the others. An approval lets the IP open
+more connections on that node without asking again while it has one open and the
+panel lists no IP, other than the node's own, that was unknown when the request
+started. An IP that leaves the snapshot and returns is unknown again, so the node asks the panel and a newer
+device's precedence takes effect there too.
+
+The panel requests live IPs from the reporting nodes. A WebSocket notification
+wakes the node's review worker, and REST polling covers disconnected WebSocket
+clients. Active retries run five and fifteen seconds after the two-second
+admission wait, within the 30-second background review window. If the conflict
+outlives the window, the next answer schedules another one to start 30 seconds
+later. Every node, including REST-only ones, polls by then and schedules its five-
+and fifteen-second checks for the same instants, so stable sharing is banned in a
+later window. `age_ms` is negative until the window starts. Independent node
+sequences protect each user's live set from late periodic reports. A shared ban
+requires client uplink from enough currently reported IPs to exceed the limit, in
+answers received within five seconds of each other and each covering at most the
+five seconds before it. Two devices that are never active in the same check are
+not banned. An unanswered check leaves the authorized IP connected. If the old node
+stops reporting, its IP ages out 300 seconds after the last observation.
+
+Answers for one user are serialized by a lock. The panel retries contended answers
+for up to one second per request and then returns 503, and the node answers again
+at its next check. A report that cannot take the lock is checked again on the next
+report.
+
+Nodes with and without the protocol can serve the same account. A move to a handoff
+node is handled as above whichever node held the earlier IP. A legacy node keeps its
+own rules: it rejects and reports any new connection that exceeds the limit in its
+latest panel snapshot, including a new connection from the earlier IP after a move
+away. Moves to a legacy node therefore have no handoff, and the panel bans as before
+when a legacy node reports a conflicting IP that it did not report when the conflict
+began.
+
+An IP that a legacy node only keeps reporting means an open connection, not a device
+in use: a dead idle connection can remain for about 300 seconds with Xray and 975
+with sing-box. The panel's recheck does not ban it. Instead, once an IP that is
+active on a handoff node conflicts with it, the panel has the legacy node drop the
+user and refuse it for 60 seconds, or 120 seconds without a WebSocket, because such
+a node polls its bans once a minute. This uses the node's `device_bans` format for
+that node only. It is not an account ban, and the panel does not log it as one; it
+writes an `info` entry, `[DeviceHandoff] Legacy node asked to drop a user`.
+
+- A dead connection disappears from the node's next report, and the conflict ends.
+- A device still in use reconnects. The node rejects it against the panel snapshot,
+  or the panel bans it when the node reports the IP again.
+
+The panel bans a returning IP only if a report without it arrived in between, so a
+disconnect that never took effect, for example on a node whose clock is more than
+the disconnect ahead, cannot cause a ban. It is retried 60 seconds after it ends, at
+most three times per conflict. Losing the node's records without a report, through a
+WebSocket reconnect or expiry, does not count as a disappearance either; the review
+then stays open until the node reports or 1,200 seconds pass, and admissions and
+reports in between keep the node's IPs from the start of the conflict. The node must hold a single device of the user, whose
+IPs it already reported when the conflict began, and the count must fit the limit
+without all such legacy nodes. Otherwise nothing is disconnected, so another device
+of the account is not interrupted.
+
+Two further signals ban whichever node triggers them:
+
+- Continued uplink. Traffic reports from a legacy node are considered from 15
+  seconds after the conflict begins. The first with uplink (raw bytes above zero)
+  marks the start of an interval; the next, at most the larger of 180 seconds and
+  three push intervals later, bans if enough IPs that were active on handoff nodes in
+  the last 120 seconds exceed the limit together with one device on the legacy node.
+  With the default 60-second push interval this takes at most about 135 seconds of
+  continuous use. Traffic is per user, so if any of the node's IPs would fit the
+  limit, this signal does not ban.
+- Residual time. If the count still exceeds the limit using only IPs observed at
+  least 1,200 seconds after the conflict began, and a legacy node reports one of
+  them, the next handoff answer bans.
+
+A node counts as running the
+protocol for 600 seconds after it last advertised support in a handshake or called
+`device-handoff`. A handshake without support ends that status.
+
 ## Device ban log
 
 The panel attempts to write one `warning` entry, `[DeviceBan] Device ban started`,
@@ -178,17 +280,18 @@ for each new ban. An active ban produces no additional start entry. The panel
 continues processing bans and sending them to connected nodes if its Laravel log
 channel fails, including when WebSocket debug logging is enabled.
 
-A ban from the panel's combined count lasts three minutes. For a node-reported
-ban, the panel uses the earlier of the reported deadline and three minutes from
-its own current time.
+A ban from the panel's combined count lasts five minutes. For a node-reported
+ban, the panel uses the earlier of the reported deadline and five minutes from
+its own current time. Legacy nodes still propose their three-minute deadlines
+during a rolling upgrade.
 
 | Field | Meaning |
 | --- | --- |
 | `user_id` | Banned user |
-| `source` | `panel`: the panel detected a combined count above `device_limit` while processing an online-device report. `node`: a node reported that it rejected an incoming connection after its device check exceeded the limit. |
-| `node_id` | Node whose report started the ban |
+| `source` | `panel`: the panel detected a combined count above `device_limit` while processing an online-device report, a handoff answer or a legacy node's traffic report. `node`: a node reported that it rejected an incoming connection after its device check exceeded the limit. |
+| `node_id` | Node whose device or traffic report started the ban, or whose request or report opened the review that confirmed it |
 | `until`, `until_ms` | End of the ban, as application-timezone time and Unix milliseconds |
-| `device_limit`, `device_count`, `ips` | `panel` only: the limit, the counted devices (the larger of distinct IPv4 and distinct IPv6 addresses) and the IPs counted: those reported within the last 300 seconds and not before an earlier ban ended |
+| `device_limit`, `device_count`, `ips` | `panel` only: the limit, the counted devices (the larger of distinct IPv4 and distinct IPv6 addresses) and the IPs counted: those reported within the last 300 seconds and not before an earlier ban ended. A ban confirmed by uplink lists the IPs active on handoff nodes and, for a legacy node's traffic report, that node's IPs; one from the residual time lists the IPs observed after it |
 
 A node's device check can combine its local connection IPs, a recent panel
 snapshot and the incoming IP. Several exit IPs, such as those from a `dialer-proxy`
