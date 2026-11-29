@@ -29,11 +29,12 @@ class ServerController extends Controller
             return response()->json(['message' => 'A valid node is required'], 422);
         }
         if ($request->isMethod('GET')) {
-            return response()->json(['checks' => $handoff->checks($node->id)]);
+            // The node tells the panel's time from now_ms when it answers.
+            return response()->json(['checks' => $handoff->checks($node->id), 'now_ms' => now()->getTimestampMs()]);
         }
         if ($request->exists('answers')) {
-            $answers = self::validAnswers($request->validate(['answers' => 'required|array|max:128'])['answers']);
-            if (!$handoff->answers($node, $answers)) {
+            $data = $request->validate(['answers' => 'required|array|max:128', 'sampled_ms' => 'required|integer|min:1']);
+            if (!$handoff->answers($node, self::validAnswers($data['answers']), (int) $data['sampled_ms'])) {
                 return response()->json(['message' => 'Some device checks are busy'], 503);
             }
             return response()->json(['checks' => []]);

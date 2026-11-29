@@ -25,7 +25,7 @@ class DeviceHandoffService
     // Where a node cannot tell whether a client is connected, sharing is
     // confirmed by uplink from too many devices within this time, found twice
     // with new uplink in between. Nodes check at the same instants, this far
-    // apart, and answers this close together are read as one check.
+    // apart, and answers sampled this close together are read as one check.
     private const WINDOW_MS = 30000;
     private const EVIDENCE_MS = 5000;
     private const STRIKE_MIN_MS = 25000;
@@ -240,8 +240,10 @@ class DeviceHandoffService
     /**
      * Process a node's answers, retrying the users whose lock is held. Returns
      * false if some are still unprocessed when the shared wait budget runs out.
+     *
+     * @param int $sampled when the node read its connections, by the panel's clock
      */
-    public function answers(Server $node, array $answers): bool
+    public function answers(Server $node, array $answers, int $sampled): bool
     {
         $deadline = hrtime(true) + self::ANSWER_WAIT_MS * 1000000;
         $users = ServerService::getAvailableUsers($node, array_column($answers, 'user_id'))->keyBy('id');
@@ -250,7 +252,7 @@ class DeviceHandoffService
         }
         while (true) {
             $answers = array_filter($answers, fn (array $answer) => !$this->answer(
-                $node, $answer['user_id'], $answer['id'], $answer['sequence'], $answer['ips'], $answer['active'], $answer['live'],
+                $node, $answer['user_id'], $answer['id'], $answer['sequence'], $sampled, $answer['ips'], $answer['active'], $answer['live'],
                 (int) ($users->get($answer['user_id'])?->device_limit ?? 0)
             ));
             if ($answers === []) {
@@ -276,10 +278,10 @@ class DeviceHandoffService
     }
 
     /** Returns false only when another request holds the user's lock. */
-    private function answer(Server $node, int $userId, string $id, int $sequence, array $ips, array $active, array $live, int $limit): bool
+    private function answer(Server $node, int $userId, string $id, int $sequence, int $sampled, array $ips, array $active, array $live, int $limit): bool
     {
         $processed = false;
-        $this->locked($userId, function () use ($node, $userId, $id, $sequence, $ips, $active, $live, $limit, &$processed) {
+        $this->locked($userId, function () use ($node, $userId, $id, $sequence, $sampled, $ips, $active, $live, $limit, &$processed) {
             $processed = true;
             $state = $this->load($userId);
             if (!$state || $state['id'] !== $id || !isset($state['sources'][$node->id])) {
@@ -301,30 +303,32 @@ class DeviceHandoffService
                 return;
             }
             $now = self::now();
+            // What an answer shows is as old as its sample. It can arrive late.
+            $seen = min($now, $sampled);
             $uplink = [];
             foreach ($active as $entry) {
                 $ip = DeviceStateService::normalizeIP($entry['ip']);
-                $uplink[$ip] = max($uplink[$ip] ?? 0, $now - (int) $entry['idle_ms']);
+                $uplink[$ip] = max($uplink[$ip] ?? 0, $seen - (int) $entry['idle_ms']);
             }
-            $state['answers'][$node->id] = ['at' => $now, 'uplink' => $uplink, 'live' => $live];
+            $state['answers'][$node->id] = ['at' => $seen, 'uplink' => $uplink, 'live' => $live];
             // A connected client is in use, whether or not it sends anything.
-            foreach (array_fill_keys($live, $now) + $uplink as $ip => $at) {
+            foreach (array_fill_keys($live, $seen) + $uplink as $ip => $at) {
                 $state['active'][$ip] = max($state['active'][$ip] ?? 0, $at);
             }
             $state['active'] = array_filter($state['active'], static fn ($at) => $at >= $now - self::ACTIVE_MS);
             // Not left over from the change: used, or still connected, long after it.
-            $elapsed = $now - $state['started_at'] + self::TIMER_SLACK_MS;
-            foreach (($elapsed >= self::CONNECTED_MS ? array_fill_keys($live, $now) : [])
+            $elapsed = $seen - $state['started_at'] + self::TIMER_SLACK_MS;
+            foreach (($elapsed >= self::CONNECTED_MS ? array_fill_keys($live, $seen) : [])
                 + array_filter($uplink, static fn ($at) => $at > $state['started_at'] + self::SETTLE_MS) as $ip => $at) {
                 $state['settled'][$ip] = max($state['settled'][$ip] ?? 0, $at);
             }
             $state['settled'] = array_filter($state['settled'] ?? [], static fn ($at) => $at >= $now - self::ACTIVE_MS);
 
             $sources = $bans->getAdmissionSources($userId);
-            $proven = $this->proven($state, $sources, $now);
-            $connected = $elapsed >= self::CONNECTED_MS ? $this->connected($state, $sources, $now) : [];
+            $proven = $this->proven($state, $sources, $seen);
+            $connected = $elapsed >= self::CONNECTED_MS ? $this->connected($state, $sources, $seen) : [];
             $inUse = array_values(array_unique([...$connected, ...$proven]));
-            $since = $now - $state['strike_at'];
+            $since = $seen - $state['strike_at'];
             if (DeviceStateService::countDevices($connected) > $limit
                 || (DeviceStateService::countDevices($inUse) > $limit && $since >= self::STRIKE_MIN_MS && $since <= self::STRIKE_MAX_MS)) {
                 $bans->banConfirmedDevices($userId, $state['notify'], $limit, $inUse);
@@ -336,7 +340,7 @@ class DeviceHandoffService
             // would count part of that window as a check of its own.
             if (DeviceStateService::countDevices($inUse) > $limit && $since > self::STRIKE_MAX_MS
                 && $elapsed >= self::SETTLE_MS + self::WINDOW_MS) {
-                $state['strike_at'] = $now;
+                $state['strike_at'] = $seen;
             }
 
             // Past the residual time, an IP a legacy node still reports is in use.
@@ -373,8 +377,8 @@ class DeviceHandoffService
      * is then a new conflict (see forgetOrigin). Only nodes whose IPs predate
      * the conflict are asked, and only if they hold a single device between
      * them: one device can be connected to several nodes, but a second one
-     * would be interrupted for nothing. The same goes for that device unless
-     * the others are all in use: the newcomer can have left one of the handoff
+     * would be interrupted for nothing. The same goes for that device unless it
+     * exceeds the limit together with those in use elsewhere: the newcomer can have left one of the handoff
      * nodes, and the legacy nodes' device would return while the connection it
      * left there is still open.
      *
@@ -390,8 +394,8 @@ class DeviceHandoffService
         if (self::count($legacy) !== 1 || self::count($sources) <= $limit || self::count($others) > $limit) {
             return $disconnects;
         }
-        $inUse = array_diff(self::inUse($state, $others, $now), ...array_values($legacy));
-        if (DeviceStateService::countDevices($inUse) < $limit) {
+        $inUse = self::inUse($state, $others, $now);
+        if (DeviceStateService::countDevices(array_merge($inUse, ...array_values($legacy))) <= $limit) {
             return $disconnects;
         }
         foreach (array_keys($legacy) as $nodeId) {
@@ -559,11 +563,11 @@ class DeviceHandoffService
     }
 
     /** The IPs whose clients are connected in the current check. */
-    private function connected(array $state, array $sources, int $now): array
+    private function connected(array $state, array $sources, int $seen): array
     {
         $connected = [];
         foreach ($state['answers'] as $nodeId => $answer) {
-            if ($answer['at'] >= $now - self::EVIDENCE_MS) {
+            if (abs($answer['at'] - $seen) <= self::EVIDENCE_MS) {
                 array_push($connected, ...array_intersect($answer['live'], $sources[$nodeId] ?? []));
             }
         }
@@ -571,12 +575,12 @@ class DeviceHandoffService
     }
 
     /** The IPs with uplink in the current check, after the network change settled and after any first strike. */
-    private function proven(array $state, array $sources, int $now): array
+    private function proven(array $state, array $sources, int $seen): array
     {
-        $since = max($state['started_at'] + self::SETTLE_MS, $now - self::WINDOW_MS, $state['strike_at']);
+        $since = max($state['started_at'] + self::SETTLE_MS, $seen - self::WINDOW_MS, $state['strike_at']);
         $proven = [];
         foreach ($state['answers'] as $nodeId => $answer) {
-            if ($answer['at'] >= $now - self::EVIDENCE_MS) {
+            if (abs($answer['at'] - $seen) <= self::EVIDENCE_MS) {
                 $recent = array_filter($answer['uplink'], static fn ($at) => $at > $since);
                 array_push($proven, ...array_intersect(array_map('strval', array_keys($recent)), $sources[$nodeId] ?? []));
             }

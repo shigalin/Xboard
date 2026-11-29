@@ -223,12 +223,15 @@ with its open IPs and, for each that sent client data, how long ago (`idle_ms`).
 Downlink, TCP keepalives and data sent to a dead connection are not client data.
 Independent node sequences protect each user's live set from late periodic reports.
 
-The response lists all of the node's users under review, ordered by ID. A node answers
-in that order, at most 128 users per request, and reads each user's connections when it
-builds that user's request. Nodes that share users therefore answer about the same one
-at about the same time. A failed request does not hold back the ones after it. The panel
-drops answers that a device report with a later sequence overtook, so a node repeats a
-request, once, if one of its reports took a sequence meanwhile.
+The response lists all of the node's users under review and the panel's time (`now_ms`).
+A node reads the connections of all of them at once and answers in requests of at most
+128 users, each with the time of that sample by the panel's clock (`sampled_ms`). The
+panel dates everything in an answer by it, not by its arrival, and compares the samples
+of several nodes. A time in the future counts as the arrival. A failed request does not
+hold back the ones after it. The panel drops answers that a device report with a later
+sequence overtook, so if one of the node's reports took a sequence meanwhile, the node
+samples the users it has not finished again and repeats a request that was already sent,
+once.
 `next_ms` counts from the response, however long the answers take. The `checks` in the
 response to answers are always empty.
 
@@ -236,11 +239,10 @@ The answer also lists the open IPs whose clients are known to be connected (`liv
 On Linux the node asks the kernel, through `sock_diag`, how long ago the client of each
 TCP connection on the node's ports last acknowledged anything. A connection is
 identified by the node's port and the client's address and port, so connections that
-drain on an earlier port after a change are still recognized. The exception is a new
-session inside an existing AnyTLS, Mieru or ShadowTLS connection from before the change with
-sing-box, which does not pass on the port, or one whose destination is a FakeIP address:
-nothing is known about its client. The same goes for a client that is connected to
-several addresses of the node from one port. Nodes send TCP keepalives
+drain on an earlier port after a change are still recognized: a change of the port, or
+of the transport from or to plain TCP, replaces the kernel instance, and the earlier one
+keeps its own. Nothing is known about a client that is connected to several addresses of
+the node from one port. Nodes send TCP keepalives
 after 30 idle seconds, every 10 seconds, and a client that answered within 45 seconds is
 connected. The client's system answers, so a phone that is asleep or an app in the
 background is connected too. A connection whose client has been silent longer, with at
@@ -275,7 +277,7 @@ banned like sharing.
 
 For these IPs a check counts client data instead. It finds sharing when enough reported
 IPs to exceed the limit are connected or sent client data in the last 30 seconds,
-reading answers received within five seconds of each other as one check. Two checks 25
+reading answers sampled within five seconds of each other as one check. Two checks 25
 to 50 seconds apart must find it, the second from data sent after the first, before the
 panel bans. The first is at least 65 seconds after the request, and data from the first
 35 seconds never counts. Devices that are never active within the same 30 seconds are
@@ -318,8 +320,8 @@ WebSocket reconnect or expiry, does not count as a disappearance either; the rev
 then stays open until the node reports or 1,200 seconds pass, and admissions and
 reports in between keep the node's IPs from the start of the conflict. The legacy nodes whose IPs
 of the user were all reported when the conflict began must hold a single device between
-them, the count must fit the limit without them, and the devices on handoff nodes that
-are in use must reach the limit. Otherwise nothing is disconnected,
+them, the count must fit the limit without them, and that device must exceed the limit
+together with the IPs in use on handoff nodes. Otherwise nothing is disconnected,
 so another device of the account is not interrupted, whichever of these nodes it uses.
 A device that moved between two handoff nodes was active on its earlier IP shortly
 before, so apart from the newcomer's, an IP is in use only if it sent client data more
@@ -372,7 +374,8 @@ own ban ends by the panel's current setting, and after five minutes at the lates
 panel keeps the end of a ban for another 24 hours, so a late report of a violation from
 before that end does not start a second ban. Legacy nodes send no duration: their own bans last three minutes, and
 the panel keeps the earlier of that and its setting. Violations from before the panel
-first answered are queued as well, if its first `device-bans` request failed.
+first answered are queued as well, if its first `device-bans` request failed. If it then
+turns out to have no such endpoint, the node returns to its own cooldown.
 
 The user list in the admin shows the end of an active ban (`device_ban_until` in
 `user/fetch`, Unix seconds or null) next to the device count until it passes. Dropping a
