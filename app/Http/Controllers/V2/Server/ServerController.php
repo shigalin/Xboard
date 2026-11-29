@@ -33,7 +33,10 @@ class ServerController extends Controller
                 'answers.*.ips' => 'present|array|max:256',
                 'answers.*.ips.*' => 'required|ip',
                 'answers.*.active' => 'present|array|max:256',
-                'answers.*.active.*' => 'required|ip',
+                'answers.*.active.*.ip' => 'required|ip',
+                'answers.*.active.*.idle_ms' => 'required|integer|min:0',
+                'answers.*.live' => 'present|array|max:256',
+                'answers.*.live.*' => 'required|ip',
             ]);
             if (!$handoff->answers($node, $data['answers'])) {
                 return response()->json(['message' => 'Some device checks are busy'], 503);

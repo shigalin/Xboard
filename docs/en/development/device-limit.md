@@ -184,9 +184,9 @@ device, so the slot also takes one address of the other family if that does not 
 the count. An address is not taken if a node reports it, or asks for it, while holding
 other addresses of the account but not the newcomer's, because it is then the earlier
 device's. An earlier device's address that no node has reported, requested on a node
-where that device has no connection, cannot be told apart and is taken. Uplink from
-either address of the slot counts as uplink from the newcomer, so using only one of
-them does not hide sharing. A cleared old IP frees an ordinary slot
+where that device has no connection, cannot be told apart and is taken. Either address
+of the slot in use means the newcomer is, so using only one of them does not hide
+sharing. A cleared old IP frees an ordinary slot
 immediately. The newcomer takes
 precedence: once admitted, new connections from the earlier IP are denied without
 a ban. Its existing connections stay open, except on a legacy node (see below). An IP that would raise the count
@@ -194,6 +194,14 @@ more than one above the limit is denied without a reservation, and the panel wak
 the reporting nodes, at most once every two seconds, to clear stale IPs. Once the
 newcomer's IP is reported and the count fits the limit, the move is complete and
 the next IP change can start without waiting for a node to answer a check.
+
+A limit of N means at most N devices are connected. A device that is connected counts
+whether or not it sends anything, so a connected newcomer keeps its slot. Where a node
+cannot tell whether the newcomer is connected (see below), a device can return to its
+earlier network while connections on both are still open: if the newcomer's addresses
+sent no client data for 60 seconds, and every node holding them answered a check within
+45 seconds, another IP that is already reported takes over the slot after the same
+two-second wait and becomes the newcomer.
 
 A node sends one request for connections that ask the same question (user, IP and
 the node's other local IPs) and gives them all the answer. A connection that
@@ -204,17 +212,51 @@ started. An IP that leaves the snapshot and returns is unknown again, so the nod
 device's precedence takes effect there too.
 
 The panel requests live IPs from the reporting nodes. A WebSocket notification
-wakes the node's review worker, and REST polling covers disconnected WebSocket
-clients. Active retries run five and fifteen seconds after the two-second
-admission wait, within the 30-second background review window. If the conflict
-outlives the window, the next answer schedules another one to start 30 seconds
-later. Every node, including REST-only ones, polls by then and schedules its five-
-and fifteen-second checks for the same instants, so stable sharing is banned in a
-later window. `age_ms` is negative until the window starts. Independent node
-sequences protect each user's live set from late periodic reports. A shared ban
-requires client uplink from enough currently reported IPs to exceed the limit, in
-answers received within five seconds of each other and each covering at most the
-five seconds before it. Two devices that are never active in the same check are
+wakes the node's review worker, and REST polling every 30 seconds covers
+disconnected WebSocket clients. Each check in the response carries `next_ms`, the
+time until the next instant at which every node checks that user: 7 and 17 seconds
+after the request, then 65 seconds and every 30 seconds from there. A node answers
+with its open IPs and, for each that sent client data, how long ago (`idle_ms`).
+Downlink, TCP keepalives and data sent to a dead connection are not client data.
+Independent node sequences protect each user's live set from late periodic reports.
+
+The answer also lists the open IPs whose clients are known to be connected (`live`).
+On Linux the node asks the kernel, through `sock_diag`, how long ago the client of each
+TCP connection on the node's port last acknowledged anything. Nodes send TCP keepalives
+after 30 idle seconds, every 10 seconds, and a client that answered within 45 seconds is
+connected. The client's system answers, so a phone that is asleep or an app in the
+background is connected too. A connection whose client has been silent longer, with at
+least two unanswered keepalives or retransmissions, is dead: the node closes it at its
+next check, at most 30 seconds later, instead of leaving the IP online for up to 15
+minutes.
+
+90 seconds after the request, the panel bans if the clients of too many devices are
+connected in one check. By then an earlier network has closed (Android keeps it for 30
+seconds by default) and a client that is gone has been noticed. Checks at 65, 95, 125
+seconds and so on make that 95 seconds in practice. A new newcomer restarts the time.
+
+Nothing is known about the client, and `live` omits the IP, when:
+
+- the client connects through a relay that sends PROXY headers, or a CDN. The TCP
+  connection is the relay's, under another address;
+- the transport is not plain TCP (WebSocket, gRPC, HTTPUpgrade, XHTTP), because it can
+  run through a CDN;
+- the protocol or the flow uses UDP (Hysteria, TUIC, native Shadowsocks or Snell UDP);
+- an XUDP flow outlives the connection that carried it, or the node cannot read socket
+  diagnostics.
+
+The panel also ignores `live` from a node with child nodes unless the node accepts PROXY
+headers (`acceptProxyProtocol` or `proxyProtocolTrustedIPs`): a relay without them looks
+like a client and stays connected after the client is gone. A relay that is not
+configured as a child node cannot be recognized, so a network change behind one is
+banned like sharing.
+
+For these IPs a check counts client data instead. It finds sharing when enough reported
+IPs to exceed the limit are connected or sent client data in the last 30 seconds,
+reading answers received within five seconds of each other as one check. Two checks 25
+to 50 seconds apart must find it, the second from data sent after the first, before the
+panel bans. The first is at least 65 seconds after the request, and data from the first
+35 seconds never counts. Devices that are never active within the same 30 seconds are
 not banned. An unanswered check leaves the authorized IP connected. If the old node
 stops reporting, its IP ages out 300 seconds after the last observation.
 
@@ -234,7 +276,7 @@ began.
 An IP that a legacy node only keeps reporting means an open connection, not a device
 in use: a dead idle connection can remain for about 300 seconds with Xray and 975
 with sing-box. The panel's recheck does not ban it. Instead, once an IP that is
-active on a handoff node conflicts with it, the panel has the legacy node drop the
+connected or active on a handoff node conflicts with it, the panel has the legacy node drop the
 user and refuse it for 60 seconds, or 120 seconds without a WebSocket, because such
 a node polls its bans once a minute. This uses the node's `device_bans` format for
 that node only. It is not an account ban, and the panel does not log it as one; it
@@ -257,13 +299,14 @@ of the account is not interrupted.
 
 Two further signals ban whichever node triggers them:
 
-- Continued uplink. Traffic reports from a legacy node are considered from 15
+- Continued uplink. Traffic reports from a legacy node are considered from 35
   seconds after the conflict begins. The first with uplink (raw bytes above zero)
   marks the start of an interval; the next, at most the larger of 180 seconds and
   three push intervals later, bans if enough IPs that were active on handoff nodes in
   the last 120 seconds exceed the limit together with one device on the legacy node.
-  With the default 60-second push interval this takes at most about 135 seconds of
-  continuous use. Traffic is per user, so if any of the node's IPs would fit the
+  With the default 60-second push interval this takes at most about 155 seconds of
+  continuous use. An IP on a handoff node whose client is connected counts as active.
+  Traffic is per user, so if any of the node's IPs would fit the
   limit, this signal does not ban.
 - Residual time. If the count still exceeds the limit using only IPs observed at
   least 1,200 seconds after the conflict began, and a legacy node reports one of
