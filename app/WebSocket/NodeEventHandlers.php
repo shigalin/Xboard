@@ -84,10 +84,10 @@ class NodeEventHandlers
         $users = ServerService::getAvailableUsers($node);
         $userIds = $users->pluck('id')->toArray();
 
-        $snapshot = app(DeviceBanService::class)->getDeviceSnapshot($userIds);
-        NodeRegistry::send($nodeId, 'sync.devices', $snapshot);
-
-        BestEffortLog::write('debug', "[WS] Node#{$nodeId} requested devices, sent " . count($snapshot['users']) . " users");
+        $count = self::sendDeviceSnapshot($nodeId, $userIds);
+        if ($count !== null) {
+            BestEffortLog::write('debug', "[WS] Node#{$nodeId} requested devices, sent {$count} users");
+        }
     }
 
     /**
@@ -100,10 +100,24 @@ class NodeEventHandlers
 
         $users = ServerService::getAvailableUsers($node);
         $userIds = $users->pluck('id')->toArray();
-        $snapshot = app(DeviceBanService::class)->getDeviceSnapshot($userIds);
-        NodeRegistry::send($nodeId, 'sync.devices', $snapshot);
+        $count = self::sendDeviceSnapshot($nodeId, $userIds);
+        if ($count !== null) {
+            BestEffortLog::write('debug', "[WS] Pushed device state to node#{$nodeId}: {$count} users");
+        }
+    }
 
-        BestEffortLog::write('debug', "[WS] Pushed device state to node#{$nodeId}: " . count($snapshot['users']) . " users");
+    private static function sendDeviceSnapshot(int $nodeId, array $userIds): ?int
+    {
+        $sourceNode = (NodeRegistry::get($nodeId)?->deviceSourcesV1 ?? false) ? $nodeId : null;
+        $snapshot = app(DeviceBanService::class)->getDeviceSnapshot($userIds, $sourceNode);
+        if (NodeRegistry::send($nodeId, 'sync.devices', ['users' => (object) $snapshot['users']] + $snapshot)) {
+            return count($snapshot['users']);
+        }
+        if ($sourceNode !== null) {
+            // A full Workerman queue can refuse even the small REST hint.
+            Redis::sadd('device:push_pending_nodes', $nodeId);
+        }
+        return null;
     }
 
     /**

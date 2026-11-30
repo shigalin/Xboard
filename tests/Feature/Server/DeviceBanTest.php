@@ -227,6 +227,96 @@ class DeviceBanTest extends TestCase
             ->assertOk()->assertJsonPath("users.{$user->id}", ['198.51.100.2']);
     }
 
+    public function test_device_snapshot_distinguishes_ips_reported_only_by_the_receiver(): void
+    {
+        $user = $this->makeUser();
+        $node = $this->makeServer(1);
+        $other = $this->makeServer(1);
+        $key = "user_devices:{$user->id}";
+        $now = time();
+        Redis::hmset($key, [
+            "{$node->id}:192.0.2.1" => $now,
+            "{$other->id}:192.0.2.1" => $now,
+            "{$node->id}:2001:db8::1" => $now,
+            "{$other->id}:2001:db8::1" => $now - 310,
+            "{$other->id}:198.51.100.2" => $now,
+            "{$node->id}:198.51.100.3" => $now,
+            "{$other->id}:::ffff:198.51.100.3" => $now,
+            "{$node->id}:2001:db8::2" => $now,
+            "{$other->id}:2001:0db8:0:0:0:0:0:2" => $now,
+        ]);
+
+        $check = function (array $data) use ($user): void {
+            $this->assertEqualsCanonicalizing([
+                '192.0.2.1', '2001:db8::1', '198.51.100.2',
+                '198.51.100.3', '::ffff:198.51.100.3', '2001:db8::2', '2001:0db8:0:0:0:0:0:2',
+            ], $data['users'][$user->id]);
+            $this->assertSame([$user->id => ['2001:db8::1']], $data['local_only'] ?? null);
+        };
+        $endpoint = '/api/v2/server/devices?' . http_build_query($this->auth($node));
+        $response = $this->getJson($endpoint . '&device_sources_v1=1')->assertOk();
+        $check($response->json());
+        $legacy = $this->getJson($endpoint)->assertOk()->json();
+        $this->assertSame(['users' => $response->json('users')], $legacy);
+
+        [$socket, $peer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        stream_set_blocking($peer, false);
+        $connection = new TcpConnection(new Select(), $socket);
+        NodeRegistry::add($node->id, $connection);
+        try {
+            NodeEventHandlers::handleDeviceRequest($connection, $node->id);
+            $legacy = json_decode(stream_get_contents($peer), true, flags: JSON_THROW_ON_ERROR)['data'];
+            $this->assertSame(['users' => $response->json('users')], $legacy);
+            $connection->deviceSourcesV1 = true;
+            NodeEventHandlers::handleDeviceRequest($connection, $node->id);
+            $check(json_decode(stream_get_contents($peer), true, flags: JSON_THROW_ON_ERROR)['data']);
+            NodeEventHandlers::pushDeviceStateToNode($node->id);
+            $check(json_decode(stream_get_contents($peer), true, flags: JSON_THROW_ON_ERROR)['data']);
+        } finally {
+            NodeRegistry::remove($node->id, $connection);
+            $connection->destroy();
+            fclose($peer);
+        }
+    }
+
+    public function test_device_snapshot_falls_back_to_rest_at_the_websocket_buffer_limit(): void
+    {
+        $node = $this->makeServer(1);
+        $connection = \Mockery::mock(TcpConnection::class);
+        $devices = [
+            'users' => (object) [1 => ['192.0.2.1', '198.51.100.2']],
+            'local_only' => (object) [1 => ['192.0.2.1']],
+            'device_bans' => (object) [2 => 1800000000000],
+            'node_id' => $node->id,
+        ];
+        // Workerman's send buffer counts frame bytes as well as the JSON.
+        $json = json_encode(['event' => 'sync.devices', 'data' => $devices, 'timestamp' => time()], JSON_THROW_ON_ERROR);
+        $connection->maxSendBufferSize = strlen($json) + 10;
+        $connection->deviceSourcesV1 = true;
+        $connection->shouldReceive('getSendBufferQueueSize')->times(3)->andReturn(0, 1, 0);
+        $sent = [];
+        $connection->shouldReceive('send')->times(4)->andReturnUsing(function (string $wire) use (&$sent): bool {
+            $sent[] = json_decode($wire, true, flags: JSON_THROW_ON_ERROR)['data'];
+            return count($sent) < 4;
+        });
+        NodeRegistry::add($node->id, $connection);
+        try {
+            NodeRegistry::send($node->id, 'sync.devices', $devices);
+            NodeRegistry::send($node->id, 'sync.devices', $devices);
+            unset($devices['local_only']);
+            $connection->maxSendBufferSize = 1;
+            NodeRegistry::send($node->id, 'sync.devices', $devices);
+            NodeEventHandlers::pushDeviceStateToNode($node->id);
+        } finally {
+            NodeRegistry::remove($node->id, $connection);
+        }
+        $this->assertSame([1 => ['192.0.2.1']], $sent[0]['local_only']);
+        $this->assertSame(['device_bans' => [2 => 1800000000000], 'node_id' => $node->id, 'fetch_devices' => true], $sent[1]);
+        $this->assertSame(json_decode(json_encode($devices), true), $sent[2]);
+        $this->assertSame(['fetch_devices' => true], $sent[3]);
+        $this->assertTrue(Redis::sismember('device:push_pending_nodes', $node->id));
+    }
+
     public function test_ban_duration_setting_falls_back_to_five_minutes_when_invalid(): void
     {
         $node = $this->makeServer(1);

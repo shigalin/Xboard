@@ -89,9 +89,9 @@ class UniProxyController extends Controller
             ->pluck('id')
             ->all();
 
-        return response()->json([
-            'users' => (object) app(DeviceBanService::class)->getDeviceSnapshot($userIds)['users'],
-        ]);
+        $sourceNode = $request->query('device_sources_v1') === '1' ? (int) $node->id : null;
+        $snapshot = app(DeviceBanService::class)->getDeviceSnapshot($userIds, $sourceNode);
+        return response()->json(['users' => (object) $snapshot['users']] + array_intersect_key($snapshot, ['local_only' => true]));
     }
 
     public function alive(Request $request): JsonResponse

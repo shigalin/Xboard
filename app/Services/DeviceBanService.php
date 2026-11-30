@@ -121,10 +121,10 @@ class DeviceBanService
         return app(DeviceStateService::class)->getUsersDevices($userIds, $this->getBanDeadlines());
     }
 
-    public function getDeviceSnapshot(array $userIds): array
+    public function getDeviceSnapshot(array $userIds, ?int $nodeId = null): array
     {
         if ($userIds === []) {
-            return ['users' => []];
+            return $nodeId === null ? ['users' => []] : ['users' => [], 'local_only' => (object) []];
         }
 
         try {
@@ -138,7 +138,7 @@ class DeviceBanService
         $active = array_filter($deadlines, static fn ($until) => $until > $now);
         // Older nodes still need current IPs during a ban. Upgraded nodes
         // suppress those IPs locally when they apply the ban in this snapshot.
-        $snapshot = ['users' => app(DeviceStateService::class)->getUsersDevices($userIds, array_diff_key($deadlines, $active))];
+        $snapshot = app(DeviceStateService::class)->getUsersDeviceSnapshot($userIds, array_diff_key($deadlines, $active), $nodeId);
         if ($active !== []) {
             $snapshot['device_bans'] = (object) array_map('intval', $active);
         }

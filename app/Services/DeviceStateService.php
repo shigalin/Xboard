@@ -863,18 +863,7 @@ LUA;
         $v6 = [];
         foreach ($ips as $ip) {
             $ip = (string) $ip;
-            $bin = filter_var($ip, FILTER_VALIDATE_IP) !== false ? inet_pton($ip) : false;
-            $zone = strpos($ip, '%');
-            if ($bin === false && $zone !== false) {
-                $addr = substr($ip, 0, $zone);
-                if (filter_var($addr, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
-                    $bin = inet_pton($addr);
-                }
-            }
-            if ($bin !== false && strlen($bin) === 16
-                && strncmp($bin, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) === 0) {
-                $bin = substr($bin, 12);
-            }
+            $bin = self::packedIP($ip);
             if ($bin !== false && strlen($bin) === 16) {
                 $v6[$bin] = true;
             } else {
@@ -883,6 +872,23 @@ LUA;
         }
 
         return max(count($v4), count($v6));
+    }
+
+    private static function packedIP(string $ip): string|false
+    {
+        $bin = filter_var($ip, FILTER_VALIDATE_IP) !== false ? inet_pton($ip) : false;
+        $zone = strpos($ip, '%');
+        if ($bin === false && $zone !== false) {
+            $addr = substr($ip, 0, $zone);
+            if (filter_var($addr, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+                $bin = inet_pton($addr);
+            }
+        }
+        if ($bin !== false && strlen($bin) === 16
+            && strncmp($bin, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) === 0) {
+            return substr($bin, 12);
+        }
+        return $bin;
     }
 
     /**
@@ -911,7 +917,15 @@ LUA;
      */
     public function getUsersDevices(array $userIds, array $banDeadlines = []): array
     {
-        $result = [];
+        return $this->getUsersDeviceSnapshot($userIds, $banDeadlines)['users'];
+    }
+
+    /** Read both views from the same Redis rows. An IP may be reported by more than one node. */
+    public function getUsersDeviceSnapshot(array $userIds, array $banDeadlines, ?int $nodeId = null): array
+    {
+        $result = ['users' => []];
+        $localOnly = [];
+        $nodePrefix = $nodeId === null ? null : "{$nodeId}:";
         $now = time();
         $userIds = array_values(array_unique(array_map('intval', $userIds)));
         $rows = Redis::pipeline(function ($pipe) use ($userIds): void {
@@ -924,17 +938,38 @@ LUA;
             if (!empty($data)) {
                 $banDeadline = (int) ($banDeadlines[$userId] ?? 0);
                 $ips = [];
+                $local = [];
+                $remote = [];
                 foreach ($data as $field => $timestamp) {
                     if ($now - $timestamp <= self::TTL && $timestamp * 1000 >= $banDeadline) {
-                        $ips[] = substr($field, strpos($field, ':') + 1);
+                        $ip = substr($field, strpos($field, ':') + 1);
+                        $ips[] = $ip;
+                        if ($nodePrefix !== null) {
+                            // Legacy nodes can report a different spelling of the same IP.
+                            $bin = self::packedIP($ip);
+                            $key = $bin === false ? "\0" . $ip : "\1" . $bin;
+                            if (str_starts_with($field, $nodePrefix)) {
+                                $local[$ip] = $key;
+                            } else {
+                                $remote[$key] = true;
+                            }
+                        }
                     }
                 }
                 if (!empty($ips)) {
-                    $result[$userId] = array_values(array_unique($ips));
+                    $result['users'][$userId] = array_values(array_unique($ips));
+                }
+                foreach ($local as $ip => $key) {
+                    if (!isset($remote[$key])) {
+                        $localOnly[$userId][] = (string) $ip;
+                    }
                 }
             }
         }
 
+        if ($nodePrefix !== null) {
+            $result['local_only'] = (object) $localOnly;
+        }
         return $result;
     }
 

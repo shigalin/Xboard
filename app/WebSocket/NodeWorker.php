@@ -151,6 +151,7 @@ class NodeWorker
         }
 
         parse_str($queryString, $params);
+        $conn->deviceSourcesV1 = ($params['device_sources_v1'] ?? null) === '1';
 
         if (isset($conn->authTimer)) {
             Timer::del($conn->authTimer);

@@ -10,6 +10,9 @@ use Workerman\Connection\TcpConnection;
  */
 class NodeRegistry
 {
+    private const DEVICE_WS_READ_LIMIT = 10 << 20; // xboard-node WS client limit
+    private const SERVER_WS_FRAME_HEADER_BYTES = 10; // unmasked frame with 64-bit length
+
     /** @var array<int, TcpConnection> nodeId → connection */
     private static array $connections = [];
 
@@ -78,14 +81,24 @@ class NodeRegistry
             $data['node_id'] = $nodeId;
         }
 
-        $payload = json_encode([
+        $message = [
             'event' => $event,
             'data' => $data,
             'timestamp' => time(),
-        ]);
+        ];
+        $payload = json_encode($message);
+        if ($event === 'sync.devices' && isset($data['local_only'])) {
+            // Leave room for already queued frames on shared machine sockets.
+            // The source-aware client reads the complete snapshot over REST.
+            $available = $conn->maxSendBufferSize - $conn->getSendBufferQueueSize() - self::SERVER_WS_FRAME_HEADER_BYTES;
+            if (strlen($payload) > min(self::DEVICE_WS_READ_LIMIT, $available)) {
+                unset($message['data']['users'], $message['data']['local_only']);
+                $message['data']['fetch_devices'] = true;
+                $payload = json_encode($message);
+            }
+        }
 
-        $conn->send($payload);
-        return true;
+        return $conn->send($payload) !== false;
     }
 
     /**
