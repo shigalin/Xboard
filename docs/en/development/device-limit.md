@@ -281,10 +281,20 @@ the node from one port. The generated TCP listeners send keepalives after 30 idl
 seconds and then every 10 seconds. Mieru's TCP listener uses the Go runtime's defaults.
 A client that answered within 45 seconds is
 connected. The client's system answers, so a phone that is asleep or an app in the
-background is connected too. A connection whose client has been silent longer, with at
-least two unanswered keepalives or retransmissions, is dead: the node closes it at its
-next check, at most 30 seconds later, instead of leaving the IP online for up to 15
-minutes.
+background is connected too. A client that has been silent longer, with at least two
+unanswered keepalives or retransmissions, is away. It may only have lost its network for
+a while, so its connection stays open, but from the node's next check, at most 30 seconds
+later, the connection no longer holds its IP: the IP is not reported, does not count
+towards the limit and is not in `live`. The node notices within 30 seconds that a client
+returned. Until then what it sends is not counted. If its IP still fits the limit, on
+the node and with the panel snapshot, the connection goes on and holds the IP again.
+Otherwise another device took the place meanwhile, and the node closes the connection
+without a ban. The same goes for an away connection that the kernel no longer lists as
+established, about which nothing is known. It is closed once the client has been silent for
+five minutes. The kernels do not close it earlier: Xray
+listeners have a TCP user timeout of five minutes, and the generated sing-box TCP
+listeners send 27 probes (`tcp_keep_alive_count` of the fork). Mieru's TCP listener closes
+it after about two and a half minutes.
 
 From the check at 95 seconds on, the panel bans if the clients of too many devices are
 connected in one check. A node's samples in it are alternatives: one of each node together
@@ -358,7 +368,7 @@ when a legacy node reports a conflicting IP that it did not report when the conf
 began.
 
 An IP that a legacy node only keeps reporting means an open connection, not a device
-in use: a dead idle connection can remain for about 300 seconds with Xray and 975
+in use: a dead idle connection can remain for 300 to 600 seconds with Xray and 975
 with sing-box. The panel's recheck does not ban it. Instead, once an IP that is
 connected or active on a handoff node conflicts with it, the panel has the legacy node drop the
 user and refuse it for 60 seconds, or 120 seconds without a WebSocket, because such
