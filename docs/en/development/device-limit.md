@@ -191,8 +191,14 @@ where that device has no connection, cannot be told apart and is taken. Either a
 of the slot in use means the newcomer is, so using only one of them does not hide
 sharing. A cleared old IP frees an ordinary slot
 immediately. The newcomer takes
-precedence: once admitted, new connections from the earlier IP are denied without
-a ban. Its existing connections stay open, except on a legacy node (see below). An IP that would raise the count
+precedence: with a limit of 1, once it is admitted, new connections from the earlier IP are denied
+without a ban. With a larger limit the panel cannot tell which IP was left, and another
+device of the account has nothing to do with the change, so every IP that a node reports
+or has connected may go on opening connections. A device too many is then found by the
+checks. Existing connections stay open, except on a legacy node (see below). That includes
+the other streams of a Mux connection of which one is refused. Xray reads a Mux
+connection in order, so while the panel decides about a new stream that already carries
+data, at most three seconds, the others' uplink waits. An IP that would raise the count
 more than one above the limit is denied without a reservation, and the panel wakes
 the reporting nodes, at most once every two seconds, to clear stale IPs. Once the
 newcomer's IP is reported and the count fits the limit, the move is complete and
@@ -212,7 +218,14 @@ closes does not cancel the request for the others. An approval lets the IP open
 more connections on that node without asking again while it has one open and the
 panel lists no IP, other than the node's own, that was unknown when the request
 started. An IP that leaves the snapshot and returns is unknown again, so the node asks the panel and a newer
-device's precedence takes effect there too.
+device's precedence takes effect there too. A user can have eight requests under way on a
+node, and one more for each device of the limit. Further connections are refused at once,
+without a ban. A request that was not approved keeps its place for a second, and
+connections that ask the same get its answer for that time unless the node learns of
+other IPs meanwhile. This bounds what one account can cost the panel with connections
+from many addresses. An XUDP session that goes on over another connection from the same
+IP is not asked about. If it goes on from another IP and is refused, Xray ends the Mux
+connection it was to go on over.
 
 The panel requests live IPs from the reporting nodes. A WebSocket notification
 wakes the node's review worker, and REST polling every 30 seconds covers
@@ -246,8 +259,9 @@ Evidence is only ever added to a check, so the result does not depend on the ord
 which answers arrive, and an additional answer takes nothing away. Everything starts over
 when the panel sees another device limit or a second address joins the newcomer's: the
 checks, the latest activity of each IP and the uplink of legacy nodes are forgotten, and
-only samples, client data and observations from after that count. A new newcomer starts
-the checks over. If a device report with a
+only samples, client data and observations from after that count. If the panel sees that
+the account has no limit any more, the review ends, and a limit set again starts from
+nothing. If a device report with a
 later sequence overtook an answer, the report's IPs stand, but the answer still counts as
 evidence about those of them that it names.
 `next_ms` counts from the response, however long the answers take. The `checks` in the
@@ -274,7 +288,19 @@ must show them, because a device can leave one IP and take another in between. A
 different samples of a node and 64 combinations, the largest, are looked at, which bounds
 the cost; beyond that sharing can be missed. By 90
 seconds an earlier network has closed (Android keeps it for 30 seconds by default) and a
-client that is gone has been noticed. A new newcomer restarts the time.
+client that is gone has been noticed.
+
+A new newcomer restarts the time, and with it all checks, because the device can have moved
+again. An IP that no node reports yet may never connect, so it does not if other IPs
+already exceed the limit: only an address that does not raise the count gets that far, so
+it cannot get the device banned that it belongs to. A node whose snapshot does not list
+the conflict yet admits a second move without asking. If a report or an answer of a
+handoff node then names an IP that is new to the review, raises the count and exceeds the
+limit, the time restarts as well. An IP that was seen before or the other address of a
+device does not restart it, nor does any after the first 1,024 IPs. A
+device that disconnects and takes another address before 95 seconds have passed, over and
+over, is therefore not found while a second one stays connected: a phone that alternates
+between Wi-Fi and mobile data looks the same.
 
 Nothing is known about the client, and `live` omits the IP, when:
 
@@ -307,7 +333,8 @@ stops reporting, its IP ages out 300 seconds after the last observation.
 
 Answers for one user are serialized by a lock. The panel retries contended answers
 for up to one second per request and then returns 503, and the node answers again
-at its next check. Answers are validated one by one: a malformed one, or one with more
+at its next check. A stored review that cannot be read counts as none and affects no other
+user. Answers are validated one by one: a malformed one, or one with more
 than 4,096 IPs, is left out without losing the other users' answers. A report that cannot take the lock is checked again on the next
 report.
 
@@ -338,7 +365,8 @@ disconnect that never took effect, for example on a node whose clock is more tha
 the disconnect ahead, cannot cause a ban. It is retried 60 seconds after it ends, at
 most three times per conflict. Losing the node's records without a report, through a
 WebSocket reconnect or expiry, does not count as a disappearance either; the review
-then stays open until the node reports or 1,200 seconds pass, and admissions and
+then stays open until a full report of the node leaves the user out, also if the panel
+had nothing left to remove, or 1,200 seconds pass, and admissions and
 reports in between keep the node's IPs from the start of the conflict. The legacy nodes whose IPs
 of the user were all reported when the conflict began must hold a single device between
 them, the count must fit the limit without them, and that device must exceed the limit

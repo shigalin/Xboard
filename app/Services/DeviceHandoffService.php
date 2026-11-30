@@ -46,6 +46,9 @@ class DeviceHandoffService
     // samples of several nodes, are looked at. With more, sharing can be missed.
     private const SAMPLES_MAX = 16;
     private const UNIONS_MAX = 64;
+    // How many IPs of a review are remembered. Beyond, another one that appears
+    // without a request does not start the checks over.
+    private const KNOWN_MAX = 1024;
     // How recently a handoff node's IP must have been active to count together
     // with a legacy node's uplink.
     private const ACTIVE_MS = 120000;
@@ -84,15 +87,18 @@ class DeviceHandoffService
         }
         $this->rememberCapability($node->id, true);
         $limit = (int) $user->device_limit;
-        $local = array_values(array_unique(array_map(DeviceStateService::normalizeIP(...), [...$local, $ip])));
         $ip = DeviceStateService::normalizeIP($ip);
+        $local = array_values(array_unique(array_map(DeviceStateService::normalizeIP(...), $local)));
+        $open = in_array($ip, $local, true);
+        $local = array_values(array_unique([...$local, $ip]));
 
-        return $this->locked($userId, function () use ($node, $userId, $limit, $ip, $local) {
+        return $this->locked($userId, function () use ($node, $userId, $limit, $ip, $local, $open) {
             $bans = app(DeviceBanService::class);
             if (($until = $bans->activeDeadline($userId)) !== null) {
                 return ['decision' => 'deny', 'ban_until' => $until];
             }
             if ($limit <= 0) {
+                $this->forget($userId, $this->load($userId));
                 return ['decision' => 'allow'];
             }
             if (DeviceStateService::countDevices($local) > $limit) {
@@ -126,13 +132,18 @@ class DeviceHandoffService
                 $sources[$extra['node']] = [...($sources[$extra['node']] ?? []), ...self::slot($extra)];
                 if (self::companion($extra, $node->id, $ip, $sources, $reported)) {
                     $state['candidate']['also'] = $extra['also'] = $ip;
+                    $state['known'] = self::ips([$state['known'], [$ip]]);
                     // Earlier samples were of one address.
                     $state = self::withoutEvidence($state, $now);
                     $count = self::count($sources);
                 }
             }
             if ($extra && !in_array($ip, self::slot($extra), true)) {
-                return ['decision' => self::count($sources) <= $limit ? 'allow' : 'deny'];
+                // With one device, its earlier IP is the one the newcomer replaces.
+                // With more, a device already online may have nothing to do with
+                // the change, and which IP was replaced is not known.
+                $online = $limit > 1 && ($open || self::online([$ip], $reported));
+                return ['decision' => $online || self::count($sources) <= $limit ? 'allow' : 'deny'];
             }
             if ($count > $limit + 1 && $count > self::count($reported)) {
                 // Other IPs already use the extra slot. Refuse without taking a
@@ -156,16 +167,16 @@ class DeviceHandoffService
             }
             $wake = !$extra;
             if (!$extra) {
-                // A new candidate does not restart an unresolved conflict.
-                $previous = $state && ($missing !== [] || self::count($reported) > $limit) ? $state : [];
-                $state = array_replace(
-                    $this->newState($state['sources'] ?? $sources, $node->id, $now),
-                    ['origin' => $reported],
-                    array_intersect_key($previous, [
-                        'conflict_at' => 1, 'origin' => 1, 'uplink' => 1, 'active' => 1, 'disconnects' => 1, 'since' => 1,
-                    ]),
-                    ['limit' => $limit]
-                );
+                // A new candidate does not restart an unresolved conflict. It
+                // starts the checks over, but not if the conflict is between
+                // other IPs and it may never connect.
+                $exceeded = self::count($reported) > $limit;
+                if (!$state || !$exceeded || self::online([$ip], $reported)) {
+                    $state = $this->startOver($state ?? [], $missing !== [] || $exceeded, $reported, $sources, $node->id, $now);
+                }
+                $state['limit'] = $limit;
+                $state['woken_at'] = $now;
+                $state['known'] = self::ips([$state['known'], [$ip], ...$reported]);
                 $state['candidate'] = [
                     'node' => $node->id, 'ip' => $ip, 'also' => null,
                     'allow_at' => $conflict ? $now + self::WAIT_MS : $now,
@@ -187,19 +198,19 @@ class DeviceHandoffService
      * before. An IP it merely keeps reporting can be a dead connection left by
      * a move to a handoff node, so observeTraffic() and answer() decide that.
      */
-    public function reviewReported(int $userId, int $nodeId, array $sources): bool
+    public function reviewReported(int $userId, int $nodeId, array $sources, int $limit): bool
     {
         if (!$this->allCapable([$nodeId])) {
             $state = $this->load($userId);
             return $state && array_diff($sources[$nodeId] ?? [], $state['origin'][$nodeId] ?? []) === [];
         }
         $reviewed = false;
-        $this->locked($userId, function () use ($userId, $nodeId, $sources, &$reviewed) {
+        $this->locked($userId, function () use ($userId, $nodeId, $sources, $limit, &$reviewed) {
             $reviewed = true;
-            $state = $this->load($userId);
-            if (!$state || array_diff_key($sources, $state['sources']) !== []) {
-                $now = self::now();
-                $state ??= $this->newState($sources, $nodeId, $now);
+            $now = self::now();
+            $before = $this->load($userId);
+            $state = $before ? $this->noticeArrivals($before, $sources, $nodeId, $limit, $now) : $this->newState($sources, $nodeId, $now);
+            if ($state !== $before || array_diff_key($sources, $state['sources']) !== []) {
                 $state['woken_at'] = $now;
                 if ($candidate = $this->candidate($state, $sources, $now)) {
                     $sources[$candidate['node']] ??= [];
@@ -228,8 +239,10 @@ class DeviceHandoffService
         sort($ids);
         foreach (array_chunk($ids, 500) as $chunk) {
             foreach (array_combine($chunk, Redis::mget(array_map($this->key(...), $chunk))) as $id => $value) {
-                $state = self::decode($value);
-                if ($state && isset($state['sources'][$nodeId])) {
+                // Only what the list needs is examined. It can cover many users.
+                $state = is_string($value) ? json_decode($value, true) : null;
+                if (is_string($state['id'] ?? null) && is_int($state['started_at'] ?? null)
+                    && is_int($state['woken_at'] ?? null) && isset($state['sources'][$nodeId])) {
                     $checks[] = [
                         'id' => $state['id'], 'user_id' => $id,
                         'check' => self::currentCheck($state, $now), 'next_ms' => self::nextCheck($state, $now),
@@ -289,7 +302,7 @@ class DeviceHandoffService
         while (true) {
             $answers = array_filter($answers, fn (array $answer) => !$this->answer(
                 $node, $answer['user_id'], $answer['id'], $answer['sequence'], $sampled, $error, $answer['ips'], $answer['active'], $answer['live'],
-                (int) ($users->get($answer['user_id'])?->device_limit ?? 0)
+                ($user = $users->get($answer['user_id'])) ? max(0, (int) $user->device_limit) : null
             ));
             if ($answers === []) {
                 return true;
@@ -314,20 +327,20 @@ class DeviceHandoffService
     }
 
     /** Returns false only when another request holds the user's lock. */
-    private function answer(Server $node, int $userId, string $id, int $sequence, int $sampled, int $error, array $ips, array $active, array $live, int $limit): bool
+    private function answer(Server $node, int $userId, string $id, int $sequence, int $sampled, int $error, array $ips, array $active, array $live, ?int $limit): bool
     {
         $processed = false;
         $this->locked($userId, function () use ($node, $userId, $id, $sequence, $sampled, $error, $ips, $active, $live, $limit, &$processed) {
             $processed = true;
             $state = $this->load($userId);
-            if (!$state || $state['id'] !== $id || !isset($state['sources'][$node->id])) {
-                return;
-            }
-            if ($limit <= 0) {
+            // A user this node may not serve says nothing about the account.
+            if (!$state || $state['id'] !== $id || !isset($state['sources'][$node->id]) || $limit === null) {
                 return;
             }
             $bans = app(DeviceBanService::class);
-            if ($bans->activeDeadline($userId) !== null) {
+            // Without a limit there is no conflict. One that is set again later
+            // starts from nothing.
+            if ($limit === 0 || $bans->activeDeadline($userId) !== null) {
                 $this->forget($userId, $state);
                 return;
             }
@@ -345,8 +358,18 @@ class DeviceHandoffService
                 $ip = DeviceStateService::normalizeIP($entry['ip']);
                 $uplink[$ip] = max($uplink[$ip] ?? 0, $seen - (int) $entry['idle_ms']);
             }
-            $state['answered'][$node->id] = max($state['answered'][$node->id] ?? 0, $seen);
+            $sources = $bans->getAdmissionSources($userId);
             $state = self::underLimit($state, $limit, $now);
+            $state = $this->noticeArrivals($state, $sources, $node->id, $limit, $now);
+            if ($state['id'] !== $id) {
+                $state['candidate'] = $this->candidate($state, $sources, $now);
+                if ($state['candidate']) {
+                    $sources[$state['candidate']['node']] ??= [];
+                }
+                $this->save($userId, $state, $sources, true);
+                return;
+            }
+            $state['answered'][$node->id] = max($state['answered'][$node->id] ?? 0, $seen);
             $state = self::record($state, $node->id, $seen, min($now, $seen + $error), $live, $uplink, $now);
             // A connected client is in use, whether or not it sends anything.
             foreach (array_fill_keys($live, $seen) + $uplink as $ip => $at) {
@@ -362,7 +385,6 @@ class DeviceHandoffService
             }
             $state['settled'] = array_filter($state['settled'] ?? [], $recent);
 
-            $sources = $bans->getAdmissionSources($userId);
             $confirmed = self::confirmed($state, $sources, $limit);
             if ($confirmed !== []) {
                 $bans->banConfirmedDevices($userId, $state['notify'], $limit, $confirmed);
@@ -461,14 +483,17 @@ class DeviceHandoffService
     /**
      * Users whose IPs a legacy node stopped reporting. If one of those IPs
      * returns, it is a new conflict rather than a leftover connection.
+     *
+     * @param list<int> $reported users whose IPs the report lists
+     * @param list<int>|null $affected users the report is about, or null if about all
      */
-    public function forgetOrigin(int $nodeId, array $userIds): void
+    public function forgetOrigin(int $nodeId, array $reported, ?array $affected): void
     {
-        if ($userIds === [] || $this->allCapable([$nodeId])) {
+        if ($affected === [] || $this->allCapable([$nodeId])) {
             return;
         }
         $tracked = Redis::zrangebyscore($this->index($nodeId), '(' . self::now(), '+inf');
-        foreach (array_intersect($tracked, $userIds) as $id) {
+        foreach (array_diff($affected === null ? $tracked : array_intersect($tracked, $affected), $reported) as $id) {
             $this->locked((int) $id, function () use ($nodeId, $id) {
                 $state = $this->load((int) $id);
                 if ($state && ($state['origin'][$nodeId] ?? []) !== []) {
@@ -507,7 +532,11 @@ class DeviceHandoffService
         $user = ServerService::getAvailableUsers($node, [$userId])->first();
         $limit = (int) ($user->device_limit ?? 0);
         $bans = app(DeviceBanService::class);
-        if (!$state || $limit <= 0 || $now < $state['conflict_at'] + self::SETTLE_MS
+        if ($state && $user && $limit <= 0) {
+            $this->forget($userId, $state);
+            return;
+        }
+        if (!$state || !$user || $now < $state['conflict_at'] + self::SETTLE_MS
             || $bans->activeDeadline($userId) !== null) {
             return;
         }
@@ -562,6 +591,12 @@ class DeviceHandoffService
     private static function online(array $ips, array $sources): bool
     {
         return array_intersect($ips, array_merge([], ...array_values($sources))) !== [];
+    }
+
+    /** @return list<string> the IPs in these lists, each once */
+    private static function ips(array $lists): array
+    {
+        return array_values(array_unique(array_merge([], ...array_values($lists))));
     }
 
     /** The candidate's addresses, which belong to one device. */
@@ -807,8 +842,46 @@ class DeviceHandoffService
             'conflict_at' => $now, 'origin' => $sources, 'uplink' => [], 'active' => [], 'settled' => [],
             // Legacy node ID => end of its last disconnect and how many were sent.
             'disconnects' => [],
+            // Every IP seen during the review.
+            'known' => self::ips($sources),
             'sources' => $sources, 'candidate' => null, 'notify' => $nodeId,
         ];
+    }
+
+    /** Start the checks over. What is known of an unresolved conflict stays. */
+    private function startOver(array $state, bool $unresolved, array $reported, array $sources, int $nodeId, int $now): array
+    {
+        return array_replace(
+            $this->newState($state['sources'] ?? $sources, $nodeId, $now),
+            ['origin' => $reported, 'known' => self::ips($sources)],
+            $unresolved ? array_intersect_key($state, [
+                'conflict_at' => 1, 'origin' => 1, 'uplink' => 1, 'active' => 1, 'disconnects' => 1, 'since' => 1, 'known' => 1,
+            ]) : []
+        );
+    }
+
+    /**
+     * A node that does not know of a conflict yet admits a device without
+     * asking. It can have moved there just now, so what it left is given the
+     * same time as after a request. Only an IP that is new to the review and
+     * raises the count says so: one that reconnects, or the other address of a
+     * device, does not.
+     */
+    private function noticeArrivals(array $state, array $sources, int $nodeId, int $limit, int $now): array
+    {
+        $new = array_diff(self::ips($sources), $state['known']);
+        if ($new === [] || count($state['known']) >= self::KNOWN_MAX) {
+            return $state;
+        }
+        $known = [...$state['known'], ...array_values($new)];
+        if (self::count($sources) > $limit && self::count([$known]) > self::count([$state['known']])
+            && $this->allCapable(array_keys(array_filter($sources, static fn (array $ips) => array_intersect($new, $ips) !== [])))) {
+            $state = array_replace(
+                $this->startOver($state, true, $sources, $sources, $nodeId, $now),
+                array_intersect_key($state, ['candidate' => 1, 'limit' => 1])
+            );
+        }
+        return array_replace($state, ['known' => $known]);
     }
 
     private function save(int $userId, array $state, array $sources, bool $wake): void
@@ -849,9 +922,43 @@ class DeviceHandoffService
         return self::decode(Redis::get($this->key($userId)));
     }
 
+    /** An unreadable review is none, so that it stays that user's problem. */
     private static function decode(mixed $value): ?array
     {
-        return $value ? json_decode($value, true, flags: JSON_THROW_ON_ERROR) : null;
+        $state = is_string($value) ? json_decode($value, true) : null;
+        if (!is_array($state)) {
+            return null;
+        }
+        // Not in reviews that an earlier version stored.
+        $state += ['since' => 0, 'limit' => null, 'checks' => [], 'answered' => [], 'settled' => [], 'known' => [], 'candidate' => null];
+        return self::wellFormed($state) ? $state : null;
+    }
+
+    private static function wellFormed(array $state): bool
+    {
+        $all = static fn (callable $is) => static fn ($value) => is_array($value) && array_filter($value, static fn ($item) => !$is($item)) === [];
+        $fields = static fn (array $fields) => static fn ($value) => is_array($value)
+            && array_filter($fields, static fn (callable $is, $name) => !$is($value[$name] ?? null), ARRAY_FILTER_USE_BOTH) === [];
+        $or = static fn (callable $is) => static fn ($value) => $value === null || $is($value);
+        // Node IDs and numbers of checks.
+        $byID = static fn (callable $is) => static fn ($value) => is_array($value) && $is($value)
+            && array_filter(array_keys($value), is_string(...)) === [];
+        $ips = $all(is_string(...));
+        $times = $all(is_int(...));
+        return $fields([
+            'id' => is_string(...), 'started_at' => is_int(...), 'woken_at' => is_int(...), 'since' => is_int(...),
+            'limit' => $or(is_int(...)), 'conflict_at' => is_int(...), 'notify' => is_int(...),
+            'checks' => $byID($all($fields([
+                'live' => $or($byID($all($all($ips)))), 'uplink' => $or($byID($all($all(is_bool(...))))),
+            ]))),
+            'answered' => $byID($times), 'uplink' => $byID($times), 'active' => $times, 'settled' => $times,
+            'origin' => $byID($all($ips)), 'sources' => $byID($all($ips)), 'known' => $ips,
+            'disconnects' => $byID($all($fields(['until' => is_int(...), 'tries' => is_int(...)]))),
+            'candidate' => $or($fields([
+                'node' => is_int(...), 'ip' => is_string(...), 'also' => $or(is_string(...)),
+                'allow_at' => is_int(...), 'reserve_until' => is_int(...),
+            ])),
+        ])($state);
     }
 
     private function key(int $userId): string

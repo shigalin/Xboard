@@ -179,8 +179,8 @@ class ServerService
         }
 
         $affectedUserIds = $service->syncNodeDevices($nodeId, $alive, max(0, $sequence), $fullSnapshot);
-        if ($affectedUserIds) {
-            app(DeviceBanService::class)->checkReportedDevices($node, $alive, $affectedUserIds);
+        if ($affectedUserIds !== null) {
+            app(DeviceBanService::class)->checkReportedDevices($node, $alive, $affectedUserIds, $fullSnapshot);
         }
     }
 

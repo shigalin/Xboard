@@ -160,7 +160,8 @@ class DeviceBanService
         $this->publishNewBans(array_intersect_key($reports, $eligible), 'node', (int) $node->id, [], $reportedDuration);
     }
 
-    public function checkReportedDevices(Server|int $node, array $alive, array $affectedUserIds): void
+    /** @param bool $full the report lists every user of the node, so one it leaves out has no IPs there */
+    public function checkReportedDevices(Server|int $node, array $alive, array $affectedUserIds, bool $full): void
     {
         $reported = array_filter(
             array_intersect_key($alive, array_fill_keys($affectedUserIds, true)),
@@ -168,7 +169,10 @@ class DeviceBanService
         );
         $nodeId = $node instanceof Server ? $node->id : $node;
         try {
-            app(DeviceHandoffService::class)->forgetOrigin((int) $nodeId, array_values(array_diff($affectedUserIds, array_keys($reported))));
+            // After the panel lost the node's records, a report without a user
+            // changes nothing, so the user is not among the affected.
+            $listed = array_keys(array_filter($alive, static fn ($ips) => is_array($ips) && $ips !== []));
+            app(DeviceHandoffService::class)->forgetOrigin((int) $nodeId, $listed, $full ? null : $affectedUserIds);
         } catch (\Throwable $error) {
             BestEffortLog::write('warning', 'Could not record IPs a node stopped reporting', [
                 'node_id' => $nodeId,
@@ -199,7 +203,7 @@ class DeviceBanService
                     }
                     $localCounts = array_map(DeviceStateService::countDevices(...), $sources);
                     if (max($localCounts) <= $limits[$id]
-                        && app(DeviceHandoffService::class)->reviewReported($id, (int) $nodeId, $sources)) {
+                        && app(DeviceHandoffService::class)->reviewReported($id, (int) $nodeId, $sources, (int) $limits[$id])) {
                         continue;
                     }
                     $overLimit[$id] = 0;

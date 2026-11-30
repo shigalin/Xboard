@@ -65,9 +65,7 @@ class NodeEventHandlers
         }
 
         Redis::sadd('device:push_pending_nodes', $nodeId);
-        if ($affectedUserIds !== []) {
-            app(DeviceBanService::class)->checkReportedDevices($nodeId, $data, $affectedUserIds);
-        }
+        app(DeviceBanService::class)->checkReportedDevices($nodeId, $data, $affectedUserIds, true);
         BestEffortLog::write('debug', "[WS] Node#{$nodeId} applied device report", [
             'sequence' => $sequence,
             'reported_users' => count($data),
