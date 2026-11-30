@@ -4,6 +4,7 @@ namespace App\WebSocket;
 
 use App\Models\Server;
 use App\Services\DeviceBanService;
+use App\Services\DeviceHandoffService;
 use App\Services\DeviceStateService;
 use App\Services\NodeRegistry;
 use App\Services\ServerService;
@@ -47,6 +48,7 @@ class NodeEventHandlers
         $service = app(DeviceStateService::class);
 
         $sequence = max(0, (int) ($data['device_sequence'] ?? 0));
+        $supportsHandoff = ($data['device_handoff_v1'] ?? null) === true;
 
         if (isset($data['devices']) && is_array($data['devices'])) {
             $data = $data['devices'];
@@ -59,6 +61,9 @@ class NodeEventHandlers
         }
 
         if ($sequence > 0) {
+            if ($supportsHandoff) {
+                app(DeviceHandoffService::class)->rememberCapability($nodeId, true);
+            }
             $deviceSequences = $conn->deviceSequences ?? [];
             $deviceSequences[$nodeId] = $sequence;
             $conn->deviceSequences = $deviceSequences;

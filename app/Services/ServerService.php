@@ -168,7 +168,8 @@ class ServerService
         Server $node,
         array $alive,
         int $sequence = 0,
-        bool $fullSnapshot = false
+        bool $fullSnapshot = false,
+        bool $supportsHandoff = false
     ): void
     {
         $nodeId = (int) $node->id;
@@ -180,6 +181,9 @@ class ServerService
 
         $affectedUserIds = $service->syncNodeDevices($nodeId, $alive, max(0, $sequence), $fullSnapshot);
         if ($affectedUserIds !== null) {
+            if ($sequence > 0 && $supportsHandoff) {
+                app(DeviceHandoffService::class)->rememberCapability($nodeId, true);
+            }
             app(DeviceBanService::class)->checkReportedDevices($node, $alive, $affectedUserIds, $fullSnapshot);
         }
     }

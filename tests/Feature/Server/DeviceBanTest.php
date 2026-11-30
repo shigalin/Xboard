@@ -1554,13 +1554,53 @@ class DeviceBanTest extends TestCase
         }
     }
 
-    public function test_handoff_connected_clients_are_read_from_answers_that_arrived_together(): void
+    public function test_handoff_connected_clients_need_intersecting_sample_times_or_an_earlier_observation(): void
     {
-        foreach ([[0, true], [4.5, true], [4.501, false]] as $index => [$gap, $together]) {
+        foreach ([[0, false, true], [3, false, false], [3, true, true], [4.501, true, false]] as $index => [$gap, $earlier, $banned]) {
             [$user, $a, $b] = $this->startHandoff("connected-together-{$index}");
-            $this->checkHandoff($user, 95, [[$a, ['192.0.2.1'], [], ['192.0.2.1']]]);
-            $this->checkHandoff($user, 95 + $gap, [[$b, ['198.51.100.2'], [], ['198.51.100.2']]]);
-            $this->assertSame($together, isset($this->handoffBans($a)[$user->id]));
+            $first = [$a, ['192.0.2.1'], [], ['192.0.2.1']];
+            $second = [$b, ['198.51.100.2'], [], ['198.51.100.2']];
+            if ($earlier) {
+                $this->checkHandoff($user, 65, [$first, $second]);
+            }
+            $this->checkHandoff($user, 95, [$first]);
+            $this->checkHandoff($user, 95 + $gap, [$second]);
+            $this->assertSame($banned, isset($this->handoffBans($a)[$user->id]), "gap {$gap}, earlier " . (int) $earlier);
+        }
+    }
+
+    public function test_handoff_device_reports_preserve_capability_when_the_checker_is_unavailable(): void
+    {
+        foreach ([false, true] as $websocket) {
+            $user = $this->makeUser('capability-' . (int) $websocket . '@example.com');
+            [$a, $b] = [$this->makeServer(1), $this->makeServer(1)];
+            $this->enableHandoff($a, $b);
+            $this->reportHandoffIPs($a, $user, ['192.0.2.1'], 1);
+            $this->reportHandoffIPs($b, $user, [], 1);
+            $key = "device:handoff:capability:{$b->id}";
+            Redis::del($key);
+            $report = function (int $sequence) use ($websocket, $user, $b): void {
+                $ips = [$user->id => ['198.51.100.2']];
+                $meta = ['device_sequence' => $sequence, 'device_handoff_v1' => true];
+                if ($websocket) {
+                    [$socket, $peer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                    $connection = new TcpConnection(new Select(), $socket);
+                    try {
+                        NodeEventHandlers::handleDeviceReport($connection, $b->id, $meta + ['devices' => $ips]);
+                    } finally {
+                        $connection->destroy();
+                        fclose($peer);
+                    }
+                } else {
+                    $this->postJson('/api/v2/server/report', $this->auth($b) + $meta + ['alive' => $ips, 'device_full_snapshot' => true])->assertOk();
+                }
+            };
+            $report(1);
+            $this->assertFalse((bool) Redis::get($key));
+            $report(2);
+            $this->assertSame('1', Redis::get($key));
+            $this->assertArrayNotHasKey($user->id, $this->handoffBans($a));
+            $this->assertNotNull($this->handoffCheck($a));
         }
     }
 
@@ -1572,9 +1612,9 @@ class DeviceBanTest extends TestCase
         foreach ([
             // Connected clients.
             'late' => [true, [[95, 0, 95, 20]], true], 'both late' => [true, [[95, 25, 95, 29]], true],
-            'after the check' => [true, [[95, 0, 99.501, 0]], false], 'at its end' => [true, [[95, 0, 99.5, 0]], true],
-            'before the check' => [true, [[94.499, 3, 95, 3]], false], 'at its beginning' => [true, [[94.5, 3, 95, 3]], true],
-            'later sample first' => [true, [[99, 0, 95, 6]], true], 'in the next check' => [true, [[125, 0, 95, 30]], false],
+            'after the check' => [true, [[99.5, 0, 99.501, 0]], false], 'at its end' => [true, [[99.5, 0, 99.5, 0]], true],
+            'before the check' => [true, [[94.499, 3, 94.5, 3]], false], 'at its beginning' => [true, [[94.5, 3, 94.5, 3]], true],
+            'same sample time, different arrivals' => [true, [[95, 0, 95, 6]], true], 'in the next check' => [true, [[125, 0, 95, 30]], false],
             // The check ended 99.5 seconds after the change.
             'just in time' => [true, [[95, 49.5, 95, 49.5]], true], 'too late' => [true, [[95, 49.501, 95, 49.501]], false],
             'only one too late' => [true, [[95, 0, 95, 49.501]], false],
@@ -1646,14 +1686,15 @@ class DeviceBanTest extends TestCase
         foreach ([
             // Connected clients: limit, samples, banned. A sample is the node, its time
             // and, if it shows something else, whether its client was connected.
-            'all together' => [2, [[0, 95], [1, 97.5], [2, 99.5]], true, true],
+            'all together' => [2, [[0, 95], [1, 95], [2, 95]], true, true],
+            'all in the check, at disjoint times' => [2, [[0, 95], [1, 97.5], [2, 99.5]], true, false],
             'one after the check' => [2, [[0, 95], [1, 97.5], [2, 99.501]], true, false],
             'one too early' => [1, [[0, 94.499], [1, 95]], true, false],
             'one node answers again' => [1, [[0, 95], [0, 101], [1, 95]], true, true],
             'one node answers again at once' => [1, [[0, 95], [0, 96], [1, 95]], true, true],
             'it no longer knows' => [1, [[0, 95], [0, 96, 0, false], [1, 95]], true, true],
-            'it knows only later' => [1, [[0, 95, 0, false], [0, 96], [1, 95]], true, true],
-            'both change' => [1, [[0, 95], [0, 96, 0, false], [1, 95, 0, false], [1, 96]], true, true],
+            'it knows only later' => [1, [[0, 95, 0, false], [0, 96], [1, 95]], true, false],
+            'both change' => [1, [[0, 95], [0, 96, 0, false], [1, 95, 0, false], [1, 96]], true, false],
             'never together' => [1, [[0, 95], [0, 125, 0, false], [1, 95, 0, false], [1, 125]], true, false],
             // Uplink, in two checks.
             'two checks' => [1, [[0, 65], [1, 65], [0, 95], [1, 95]], false, true],
@@ -1687,7 +1728,15 @@ class DeviceBanTest extends TestCase
             $six = count(array_filter($ips, fn ($ip) => str_contains($ip, ':')));
             return max($six, count($ips) - $six) > $limit;
         };
+        $choices = static function (array $byNode): array {
+            $choices = [[]];
+            foreach ($byNode as $options) {
+                $choices = array_merge(...array_map(fn ($chosen) => array_map(fn ($one) => [...$chosen, ...$one], [[], ...$options]), $choices));
+            }
+            return $choices;
+        };
         $hit = [];
+        $observed = [];
         for ($check = 0; $check < 12; $check++) {
             if ($begin($check) + 5000 < $now - 75000) {
                 continue;
@@ -1705,20 +1754,40 @@ class DeviceBanTest extends TestCase
                         $uplink = [...$uplink, ...array_intersect([$ip], $sources[$sample['node']] ?? [])];
                     }
                 }
-                if ($own === $check && $check >= 1) {
-                    $live[$sample['node']][] = array_intersect($sample['live'], $sources[$sample['node']] ?? []);
+                if ($own === $check) {
+                    $live[] = $sample;
+                    $observed[$check][$sample['node']] = array_unique([
+                        ...($observed[$check][$sample['node']] ?? []), ...$sample['live'],
+                    ]);
                 }
             }
-            $choices = [[]];
-            foreach ($live as $options) {
-                $choices = array_merge(...array_map(fn ($chosen) => array_map(fn ($option) => [...$chosen, ...$option], $options), $choices));
-            }
-            $hit[$check] = false;
-            foreach ($choices as $chosen) {
-                if ($exceeds($chosen)) {
-                    return true;
+            $hit[$check] = $exceeds($uplink);
+            if ($check >= 1) {
+                $repeated = [];
+                foreach ($live as $sample) {
+                    $node = $sample['node'];
+                    $repeated[$node][] = array_intersect($sample['live'], $observed[$check - 1][$node] ?? [], $sources[$node] ?? []);
                 }
-                $hit[$check] = $hit[$check] || $exceeds([...$chosen, ...$uplink]);
+                foreach ($choices($repeated) as $chosen) {
+                    if ($exceeds($chosen)) {
+                        return true;
+                    }
+                }
+                foreach (array_column($live, 'at') as $instant) {
+                    $at = [];
+                    foreach ($live as $sample) {
+                        if ($sample['at'] <= $instant && $sample['until'] >= $instant) {
+                            $node = $sample['node'];
+                            $at[$node][] = array_intersect($sample['live'], $sources[$node] ?? []);
+                        }
+                    }
+                    foreach ($choices($at) as $chosen) {
+                        if ($exceeds($chosen)) {
+                            return true;
+                        }
+                        $hit[$check] = $hit[$check] || $exceeds([...$chosen, ...$uplink]);
+                    }
+                }
             }
             if ($hit[$check] && ($hit[$check - 1] ?? false)) {
                 return true;
@@ -1921,7 +1990,12 @@ class DeviceBanTest extends TestCase
                 $this->travel(2)->seconds();
                 $this->admitHandoff($b, $user, $b1);
                 $this->reportHandoffIPs($b, $user, [$b1], 1);
-                $newcomer = fn () => $this->checkHandoff($user, 97, [[$b, [$b1], [], [$b1]]]);
+                $newcomer = function () use ($user, $b, $b1): void {
+                    // The newcomer's clock range covers all the instants at
+                    // which the other node's alternative samples were taken.
+                    $this->travelHandoff($user, 97);
+                    $this->answerHandoff($b, $user, $this->handoffState($user)['id'], ++$this->checkSequence, [$b1], [], [$b1], 2, 2);
+                };
                 $newcomerFirst && $newcomer();
                 foreach ($samples as $i => $live) {
                     if (Redis::exists("device:handoff:user:{$user->id}")) {
@@ -2192,7 +2266,7 @@ class DeviceBanTest extends TestCase
     public function test_handoff_uncertain_samples_are_not_taken_to_be_together(): void
     {
         foreach ([
-            'certain' => [[[0, 95], [1, 99.5]], true],
+            'certain but staggered' => [[[0, 95], [1, 99.5]], false],
             'uncertain, still in the check' => [[[0, 95, 4.5], [1, 98, 1.5]], true],
             'one can be after it' => [[[0, 95, 4.501], [1, 95]], false],
             'the other can be' => [[[0, 95], [1, 98, 1.501]], false],
@@ -2229,13 +2303,13 @@ class DeviceBanTest extends TestCase
         $this->assertSame([1, 2], $checks());
         // The same again adds nothing, however often a node answers.
         for ($i = 0; $i < 20; $i++) {
-            $this->checkHandoff($user, 155 + $i / 10, $live);
+            $this->checkHandoff($user, 155, $live);
         }
-        $this->assertSame([['192.0.2.1']], $this->handoffState($user)['checks'][3]['live'][$a->id]);
+        $this->assertSame([['192.0.2.1']], array_column($this->handoffState($user)['checks'][3]['live'][$a->id], 'ips'));
         foreach ([['2001:db8::1', '192.0.2.1'], ['192.0.2.1', '2001:db8::1'], []] as $ips) {
             $this->checkHandoff($user, 158, [[$a, ['192.0.2.1'], [], $ips]]);
         }
-        $this->assertCount(2, $this->handoffState($user)['checks'][3]['live'][$a->id]);
+        $this->assertSame([['192.0.2.1'], ['192.0.2.1', '2001:db8::1']], array_column($this->handoffState($user)['checks'][3]['live'][$a->id], 'ips'));
     }
 
     public function test_handoff_uplink_belongs_to_one_check_by_its_own_time(): void

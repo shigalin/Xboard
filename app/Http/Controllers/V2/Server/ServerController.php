@@ -174,7 +174,8 @@ class ServerController extends Controller
                 $node,
                 $alive,
                 (int) $request->input('device_sequence', 0),
-                $request->boolean('device_full_snapshot')
+                $request->boolean('device_full_snapshot'),
+                $request->input('device_handoff_v1') === true
             );
         }
 

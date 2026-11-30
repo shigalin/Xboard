@@ -719,10 +719,15 @@ class DeviceHandoffService
         if ($check < 0 || $until > $end || $end < $now - self::LATE_MS || $at <= ($state['since'] ?? 0)) {
             return $state;
         }
-        sort($live);
-        $samples = $state['checks'][$check]['live'][$nodeId] ?? [];
-        if ($live !== [] && count($samples) < self::SAMPLES_MAX && !in_array($live, $samples, true)) {
-            $state['checks'][$check]['live'][$nodeId][] = $live;
+        if ($live !== []) {
+            sort($live);
+            $samples = $state['checks'][$check]['live'][$nodeId] ?? [];
+            $sample = ['ips' => $live, 'at' => $at, 'until' => $until];
+            if (!in_array($sample, $samples, true)) {
+                $samples[] = $sample;
+                usort($samples, static fn (array $a, array $b) => [$a['at'], $a['until'], $a['ips']] <=> [$b['at'], $b['until'], $b['ips']]);
+                $state['checks'][$check]['live'][$nodeId] = array_slice($samples, 0, self::SAMPLES_MAX);
+            }
         }
         foreach ($uplink as $ip => $sent) {
             foreach ([$check, $check - 1] as $of) {
@@ -781,7 +786,22 @@ class DeviceHandoffService
             // A client that is still connected this long after the change is a
             // device of its own, in the first check that begins after it.
             $live = self::checkTime($check)[0] + self::TIMER_SLACK_MS >= self::CONNECTED_MS ? $evidence['live'] ?? [] : [];
-            $connected = self::exceeding([], $live, $state, $sources, $limit);
+            $connected = self::exceeding([], $live, $state, $sources, $limit, timed: true);
+            if ($connected === [] && $live !== []) {
+                // A single staggered round can describe a network change. Use
+                // it only for addresses also live on the same nodes in the
+                // preceding round, which can already be the 65-second check.
+                $repeated = [];
+                foreach ($live as $nodeId => $samples) {
+                    $earlier = self::ips(array_column($state['checks'][$check - 1]['live'][$nodeId] ?? [], 'ips'));
+                    foreach ($samples as $sample) {
+                        if ($ips = array_intersect($sample['ips'], $earlier)) {
+                            $repeated[$nodeId][] = $ips;
+                        }
+                    }
+                }
+                $connected = self::exceeding([], $repeated, $state, $sources, $limit);
+            }
             if ($connected !== []) {
                 return $connected;
             }
@@ -789,7 +809,7 @@ class DeviceHandoffService
             foreach ($evidence['uplink'] ?? [] as $nodeId => $ips) {
                 array_push($uplink, ...array_intersect(array_map('strval', array_keys($ips)), $sources[$nodeId] ?? []));
             }
-            $before[$check] = self::exceeding($uplink, $live, $state, $sources, $limit);
+            $before[$check] = $uplink === [] ? [] : self::exceeding($uplink, $live, $state, $sources, $limit, timed: true);
             if ($before[$check] !== [] && ($before[$check - 1] ?? []) !== []) {
                 return $before[$check];
             }
@@ -803,37 +823,52 @@ class DeviceHandoffService
      * can leave one IP and take another between them.
      *
      * @param list<string> $ips
-     * @param array<int, list<list<string>>> $live node ID => the IPs in each of its samples
+     * @param array<int, list<list<string>|array{ips: list<string>, at: int, until: int}>> $live samples per node
      * @return list<string> the IPs, or none
      */
-    private static function exceeding(array $ips, array $live, array $state, array $sources, int $limit): array
+    private static function exceeding(array $ips, array $live, array $state, array $sources, int $limit, bool $timed = false): array
     {
         $union = static function (array $one, array $other) use ($state, $sources): array {
             $union = self::withSlot(array_values(array_unique([...$one, ...$other])), $state['candidate'], $sources);
             sort($union);
             return $union;
         };
-        $unions = [$union($ips, [])];
-        if (DeviceStateService::countDevices($unions[0]) > $limit) {
-            return $unions[0];
+        $initial = $union($ips, []);
+        if (DeviceStateService::countDevices($initial) > $limit) {
+            return $initial;
         }
+        $unions = [['ips' => $initial, 'at' => 0, 'until' => PHP_INT_MAX]];
+        ksort($live);
         foreach ($live as $nodeId => $samples) {
             $next = [];
             foreach ($unions as $known) {
+                if ($timed) {
+                    // An unrelated node without a sample at this instant
+                    // must not prevent the other nodes from proving sharing.
+                    $next[$known['at'] . ':' . $known['until'] . ':' . implode(' ', $known['ips'])] = $known;
+                }
                 foreach ($samples as $sample) {
-                    $one = $union($known, array_intersect($sample, $sources[$nodeId] ?? []));
+                    $at = $timed ? max($known['at'], $sample['at']) : 0;
+                    $until = $timed ? min($known['until'], $sample['until']) : PHP_INT_MAX;
+                    if ($at > $until) {
+                        continue;
+                    }
+                    $one = $union($known['ips'], array_intersect($timed ? $sample['ips'] : $sample, $sources[$nodeId] ?? []));
                     if (DeviceStateService::countDevices($one) > $limit) {
                         return $one;
                     }
-                    $next[implode(' ', $one)] = $one;
+                    $next[$at . ':' . $until . ':' . implode(' ', $one)] = ['ips' => $one, 'at' => $at, 'until' => $until];
                 }
             }
-            usort($next, static fn (array $one, array $other) => count($other) <=> count($one));
+            usort($next, static fn (array $a, array $b) => (count($b['ips']) <=> count($a['ips']))
+                ?: (($b['until'] - $b['at']) <=> ($a['until'] - $a['at']))
+                ?: ($a['at'] <=> $b['at'])
+                ?: ($a['ips'] <=> $b['ips']));
             $unions = [];
             foreach ($next as $one) {
                 // One that another contains adds nothing.
                 foreach ($unions as $larger) {
-                    if (array_diff($one, $larger) === []) {
+                    if ($larger['at'] <= $one['at'] && $larger['until'] >= $one['until'] && array_diff($one['ips'], $larger['ips']) === []) {
                         continue 2;
                     }
                 }
@@ -1016,7 +1051,18 @@ class DeviceHandoffService
         }
         // Not in reviews that an earlier version stored.
         $state += ['since' => 0, 'limit' => null, 'checks' => [], 'answered' => [], 'settled' => [], 'known' => [], 'reported' => [], 'candidate' => null];
-        return self::wellFormed($state) ? $state : null;
+        if (!self::wellFormed($state)) {
+            return null;
+        }
+        // Earlier panels kept IPs without their sample times. Those readings
+        // cannot establish overlap or strengthen a subsequent check.
+        foreach ($state['checks'] as &$check) {
+            foreach ($check['live'] ?? [] as $nodeId => $samples) {
+                $check['live'][$nodeId] = array_values(array_filter($samples, static fn (array $sample) => !array_is_list($sample)));
+            }
+        }
+        unset($check);
+        return $state;
     }
 
     private static function wellFormed(array $state): bool
@@ -1029,12 +1075,14 @@ class DeviceHandoffService
         $byID = static fn (callable $is) => static fn ($value) => is_array($value) && $is($value)
             && array_filter(array_keys($value), is_string(...)) === [];
         $ips = $all(is_string(...));
+        $sample = $fields(['ips' => $ips, 'at' => is_int(...), 'until' => is_int(...)]);
+        $live = static fn ($value) => $ips($value) || ($sample($value) && $value['at'] >= 0 && $value['until'] >= $value['at']);
         $times = $all(is_int(...));
         return $fields([
             'id' => is_string(...), 'started_at' => is_int(...), 'woken_at' => is_int(...), 'since' => is_int(...),
             'limit' => $or(is_int(...)), 'conflict_at' => is_int(...), 'notify' => is_int(...),
             'checks' => $byID($all($fields([
-                'live' => $or($byID($all($all($ips)))), 'uplink' => $or($byID($all($all(is_bool(...))))),
+                'live' => $or($byID($all($all($live)))), 'uplink' => $or($byID($all($all(is_bool(...))))),
             ]))),
             'answered' => $byID($times), 'uplink' => $byID($times), 'reported' => $byID($times), 'active' => $times, 'settled' => $times,
             'origin' => $byID($all($ips)), 'sources' => $byID($all($ips)), 'known' => $ips,
