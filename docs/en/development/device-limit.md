@@ -174,9 +174,11 @@ return [
 ## Cross-node IP changes
 
 Nodes and the panel negotiate device handoff support during the handshake. A node in
-machine mode also starts if its handshake fails. It then runs without handoff and
-repeats the handshake after 5 seconds, doubling the delay up to a minute. Connections
-opened before it succeeds are reviewed like the others afterwards.
+machine mode also starts if its handshake fails. Until a handshake succeeds it enforces
+the local device limit, and holds back device snapshots so the panel does not treat it
+as a legacy node. It repeats the handshake after 5 seconds, doubling the delay up to a
+minute. A successful handshake starts reporting immediately, so connections opened
+in the meantime enter the same review as other connections.
 When the local IP count fits the limit but a panel snapshot contains a conflicting
 IP, the incoming node requests a handoff. The panel allows at most one additional
 IP per account two seconds after the request if the conflict is still unresolved.
@@ -214,7 +216,9 @@ two-second wait and becomes the newcomer.
 
 A node sends one request for connections that ask the same question (user, IP and
 the node's other local IPs) and gives them all the answer. A connection that
-closes does not cancel the request for the others. An approval lets the IP open
+closes does not cancel the request for the others. Once approved, a connection still
+has to fit the current local limit. A stricter limit requires a fresh panel decision
+if the current snapshot still conflicts. An approval lets the IP open
 more connections on that node without asking again while it has one open and the
 panel lists no IP, other than the node's own, that was unknown when the request
 started. An IP that leaves the snapshot and returns is unknown again, so the node asks the panel and a newer
@@ -235,6 +239,9 @@ after the request, then 65 seconds and every 30 seconds from there. A node answe
 with its open IPs and, for each that sent client data, how long ago (`idle_ms`).
 Downlink, TCP keepalives and data sent to a dead connection are not client data.
 Independent node sequences protect each user's live set from late periodic reports.
+An accepted sequenced device report also renews the node's `device_handoff_v1`
+capability when it advertises support. This covers both REST and WebSocket, so the
+panel can still recognize a current node if its check endpoint is temporarily down.
 
 The response lists all of the node's users under review and the panel's time (`now_ms`).
 `check` is the number of the check that takes place, from half a second before its instant
@@ -258,8 +265,8 @@ all workers, queued batches can still miss the evidence deadline.
 A sample belongs to the check during which it was certainly taken, or to none; the first
 check is at 65 seconds. An answer about a check that ended more than 45 seconds ago is too
 late, and the panel keeps a check until the one after it can no longer be answered.
-Evidence is only ever added to a check, so the result does not depend on the order in
-which answers arrive, and an additional answer takes nothing away. Everything starts over
+Samples are ranked by their observation time when a check reaches its sample cap.
+Everything starts over
 when the panel sees another device limit or a second address joins the newcomer's: the
 checks, the latest activity of each IP and the uplink of legacy nodes are forgotten, and
 only samples, client data and observations from after that count. If the panel sees that
@@ -288,9 +295,20 @@ later, the connection no longer holds its IP: the IP is not reported, does not c
 towards the limit and is not in `live`. The node notices within 30 seconds that a client
 returned. Until then what it sends is not counted. If its IP still fits the user's
 current limit, on the node and with the panel snapshot, the connection goes on and holds
-the IP again. IPs that are away on the node do not count, also if the snapshot still lists
-them. In one check, the clients that left are dealt with before those that returned, and
-of these the one whose connection is newest takes a place first.
+the IP again. Nodes request source information with `device_sources_v1=1` in REST
+device reads and the WebSocket connection URL. The snapshot's `local_only` identifies
+the IPs reported only by the receiving node. Its own connection state replaces those
+entries for admission and return checks. An IP also reported by another node remains
+in the count.
+A snapshot without `local_only` provides no source evidence, so any IP it lists may
+belong to another node. If an expanded WebSocket snapshot would exceed the available
+send buffer or the client's 10 MiB message limit, the panel instead asks the node to
+fetch the full snapshot over REST (`fetch_devices`). A node keeps one fetch in flight
+and coalesces hints that arrive meanwhile into a follow-up. It ignores a REST response
+if a newer full WebSocket snapshot supersedes it. A hint rejected by a full send buffer
+is tried again by the panel's snapshot timer.
+Each check uses one revision of the user limits. Clients that left are dealt with before
+those that returned, and of these the one whose connection is newest takes a place first.
 Otherwise another device took the place meanwhile, and the node closes the connection
 without a ban. The same goes for an away connection that the kernel no longer lists as
 established, about which nothing is known. It is closed once the client has been silent for
@@ -299,11 +317,14 @@ listeners have a TCP user timeout of five minutes, and the generated sing-box TC
 listeners send 27 probes (`tcp_keep_alive_count` of the fork). Mieru's TCP listener closes
 it after about two and a half minutes.
 
-From the check at 95 seconds on, the panel bans if the clients of too many devices are
-connected in one check. A node's samples in it are alternatives: one of each node together
-must show them, because a device can leave one IP and take another in between. At most 16
-different samples of a node and 64 combinations, the largest, are looked at, which bounds
-the cost; beyond that sharing can be missed. By 90
+From the check at 95 seconds on, the panel can use connected clients as evidence.
+Within a round it combines observations whose time ranges have a common instant.
+When the readings are staggered, an IP counts towards that proof only if the same
+node also saw it connected in the preceding round. Continuous sharing can still be
+confirmed at 95 seconds using observations from the 65-second round. A single
+staggered round cannot by itself turn a return to an earlier network into a ban.
+A node's samples are alternatives. At most 16 timed samples per node and 64
+combinations per step are kept. By 90
 seconds an earlier network has closed (Android keeps it for 30 seconds by default) and a
 client that is gone has been noticed.
 
@@ -355,8 +376,10 @@ take so long, about two seconds, that its samples miss the checks. An unanswered
 stops reporting, its IP ages out 300 seconds after the last observation.
 
 Answers for one user are serialized by a lock. The panel retries contended answers
-for up to one second per request and then returns 503, and the node answers again
-at its next check. A stored review that cannot be read counts as none and affects no other
+for up to one second per request and then returns 503. On a 503 or incomplete response,
+the node can submit the same batch once more within its original three-second budget.
+The sample time and sequences stay the same. If the budget expires, later checks
+can still provide evidence. A stored review that cannot be read counts as none and affects no other
 user. Answers are validated one by one: a malformed one, or one with more
 than 4,096 IPs, is left out without losing the other users' answers. A report that cannot take the lock is checked again on the next
 report.
@@ -416,8 +439,10 @@ Two further signals ban whichever node triggers them:
   Traffic is per user, so if any of the node's IPs would fit the
   limit, this signal does not ban. A node that did not get the panel's response reports
   the same traffic again, so a report with exactly the uplink of the node's last one
-  during the conflict, counted or not, shows no new uplink. Sharing with the same uplink
-  in two reports in a row is found a report later.
+  during the conflict, counted or not, shows no new uplink. A downlink-only report ends
+  that comparison without itself counting as uplink. Equal consecutive uplink can delay
+  detection until a different total arrives. If the earlier evidence has aged out, the
+  different total starts a new interval. The residual-time check remains available.
 - Residual time. If the count still exceeds the limit using only IPs observed at
   least 1,200 seconds after the conflict began, and a legacy node reports one of
   them, the next handoff answer bans.
