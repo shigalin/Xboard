@@ -122,7 +122,10 @@ Made or accepted by the user. Quote them when a review raises the point again; c
   address are one device. A newcomer takes precedence over the device it replaces.
 - With a limit of 2 or more, devices already online may go on opening connections while another one
   moves, which lets the network left behind do so too. Three that stay connected are banned as before.
-- A limit exceeded on a single node bans at once. Only a conflict across nodes gets a handoff.
+- On a single node a new IP that does not fit takes the place of an earlier one, without a ban:
+  with a limit of 2 or more, of the one that sent data or connected the longest ago. The third
+  replacement of an account on a node within 60 seconds is a ban. Only a conflict across nodes
+  gets a handoff. (Before 2026-11-30 a limit exceeded on a single node banned at once.)
 - The panel is always the newest part: an old panel with a newer node does not occur. A panel and
   nodes that change the `device_handoff_v1` messages are released together.
 - Nodes without handoff keep their own rules, including bans they start themselves while a device of

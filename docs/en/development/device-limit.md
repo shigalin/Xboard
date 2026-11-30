@@ -214,6 +214,28 @@ sent no client data for 60 seconds, and every node holding them answered a check
 45 seconds, another IP that is already reported takes over the slot after the same
 two-second wait and becomes the newcomer.
 
+On a single node no handoff is needed. A new IP that does not fit the limit there
+takes the place of an earlier one: the node closes that IP's connections and admits
+the newcomer, without a ban. A phone that changed networks and returns to the same
+node needs this, because it cannot close the connections it left behind, and until
+their client is found to be away, 45 to 75 seconds later, they look like a second
+device. Nothing has to be known about the earlier client, so this holds for every
+protocol. Only addresses of the newcomer's family give way, so the other address of
+a dual-stack device stays. With a limit of 2 or more the node cannot tell which
+device the newcomer replaces. It takes the place of the IP whose client sent data,
+or connected, the longest ago. That is a stand-in for the device that is gone: one
+that only receives, such as a download, can be the one replaced while the
+connections a phone left behind are newer. Its next connection then replaces those.
+Devices in use at the same time take each other's place with every connection they
+open, a single device only as often as it changes networks, so the third
+replacement of an account on a node within 60 seconds is a ban. Replacements are
+counted per node, when the newcomer is admitted, and for 60 seconds also if every
+connection closed meanwhile. The earlier connections are closed only then: if
+another node reports an IP as well, the node asks the panel as above, leaves the
+replaced IP out of the local IPs it sends, and a refusal costs the earlier device
+nothing. A node without a handoff panel replaces in the same way. Legacy nodes ban
+at once, as before.
+
 A node sends one request for connections that ask the same question (user, IP and
 the node's other local IPs) and gives them all the answer. A connection that
 closes does not cancel the request for the others. Once approved, a connection still
@@ -485,14 +507,15 @@ user from a single legacy node is not a ban and is not shown.
 | Field | Meaning |
 | --- | --- |
 | `user_id` | Banned user |
-| `source` | `panel`: the panel detected a combined count above `device_limit` while processing an online-device report, a handoff answer or a legacy node's traffic report. `node`: a node reported that it rejected an incoming connection after its device check exceeded the limit. |
+| `source` | `panel`: the panel detected a combined count above `device_limit` while processing an online-device report, a handoff answer or a legacy node's traffic report. `node`: a node reported that it banned the account: after the third replacement on it within 60 seconds, or, without a handoff, when an incoming connection exceeded the limit together with the panel snapshot. A legacy node reports every incoming connection that exceeded the limit. |
 | `node_id` | Node whose device or traffic report started the ban, or whose request or report opened the review that confirmed it |
 | `until`, `until_ms` | End of the ban, as application-timezone time and Unix milliseconds |
 | `device_limit`, `device_count`, `ips` | `panel` only: the limit, the counted devices (the larger of distinct IPv4 and distinct IPv6 addresses) and the IPs counted: those reported within the last 300 seconds and not before an earlier ban ended. A ban confirmed by uplink lists the IPs active on handoff nodes and, for a legacy node's traffic report, that node's IPs; one from the residual time lists the IPs observed after it |
 
 A node's device check can combine its local connection IPs, a recent panel
 snapshot and the incoming IP. Several exit IPs, such as those from a `dialer-proxy`
-group, can therefore trigger either source if the count exceeds the limit.
+group, can therefore trigger either source: on one node they take each other's
+place until the third replacement, across nodes the count exceeds the limit.
 
 ## Conclusion
 
