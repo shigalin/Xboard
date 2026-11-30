@@ -227,8 +227,15 @@ or connected, the longest ago. That is a stand-in for the device that is gone: o
 that only receives, such as a download, can be the one replaced while the
 connections a phone left behind are newer. Its next connection then replaces those.
 Devices in use at the same time take each other's place with every connection they
-open, a single device only as often as it changes networks, so the third
-replacement of an account on a node within 60 seconds is a ban. Replacements are
+open, devices that fit the limit only when one of them changes networks, so too many
+replacements are a ban. What is counted is an IP, not a device, and one network change
+can be several replacements. Both addresses of a dual-stack device move, so IPv4 and
+IPv6 are counted separately. And the IP replaced can belong to a device still in use,
+which then replaces the next one, until the IP left behind is replaced: up to as many
+replacements as the limit. A limit of N therefore allows 2N replacements of each
+address family on a node within 60 seconds, which is two network changes, and the next
+is a ban. With a limit of 1 that is the third. Devices beyond a larger limit that
+rarely open connections replace each other without being banned. Replacements are
 counted per node, when the newcomer is admitted, and for 60 seconds also if every
 connection closed meanwhile. The earlier connections are closed only then: if
 another node reports an IP as well, the node asks the panel as above, leaves the
@@ -240,9 +247,13 @@ A limit change starts a new replacement window and invalidates earlier approvals
 After a decrease, an IP already connected on the node keeps its place when admitted,
 and closing excess IPs then does not count as a replacement. If existing addresses of
 the other family exceed the new limit, the node refuses a new IP until that family fits
-again, without disconnecting or banning the account. If local replacement or a remote
-snapshot changes during the wait, the answer must cover the new set to authorize the
-replacement.
+again, without a ban. An XUDP session the new IP tried to continue stays open where it
+is, and a refused stream of a Mux connection does not end the others. An answer that has IPs of
+this node closed, for a replacement or after a decrease, counts only if the IPs that
+stay open are the ones it was asked about and no remote IP appeared, or left and
+returned, during the wait. Otherwise the node asks again. A connection that closes
+nothing needs no second answer, so the two addresses of a device do not invalidate each
+other's.
 
 A node sends one request for connections that ask the same question (user, IP and
 the node's other local IPs) and gives them all the answer. A connection that
@@ -515,7 +526,7 @@ user from a single legacy node is not a ban and is not shown.
 | Field | Meaning |
 | --- | --- |
 | `user_id` | Banned user |
-| `source` | `panel`: the panel detected a combined count above `device_limit` while processing an online-device report, a handoff answer or a legacy node's traffic report. `node`: a node reported that it banned the account: after the third replacement on it within 60 seconds, or, without a handoff, when an incoming connection exceeded the limit together with the panel snapshot. A legacy node reports every incoming connection that exceeded the limit. |
+| `source` | `panel`: the panel detected a combined count above `device_limit` while processing an online-device report, a handoff answer or a legacy node's traffic report. `node`: a node reported that it banned the account: after too many replacements on it within 60 seconds (see above), or, without a handoff, when an incoming connection exceeded the limit together with the panel snapshot. A legacy node reports every incoming connection that exceeded the limit. |
 | `node_id` | Node whose device or traffic report started the ban, or whose request or report opened the review that confirmed it |
 | `until`, `until_ms` | End of the ban, as application-timezone time and Unix milliseconds |
 | `device_limit`, `device_count`, `ips` | `panel` only: the limit, the counted devices (the larger of distinct IPv4 and distinct IPv6 addresses) and the IPs counted: those reported within the last 300 seconds and not before an earlier ban ended. A ban confirmed by uplink lists the IPs active on handoff nodes and, for a legacy node's traffic report, that node's IPs; one from the residual time lists the IPs observed after it |
@@ -523,7 +534,7 @@ user from a single legacy node is not a ban and is not shown.
 A node's device check can combine its local connection IPs, a recent panel
 snapshot and the incoming IP. Several exit IPs, such as those from a `dialer-proxy`
 group, can therefore trigger either source: on one node they take each other's
-place until the third replacement, across nodes the count exceeds the limit.
+place until there are too many replacements, across nodes the count exceeds the limit.
 
 ## Conclusion
 

@@ -123,9 +123,12 @@ Made or accepted by the user. Quote them when a review raises the point again; c
 - With a limit of 2 or more, devices already online may go on opening connections while another one
   moves, which lets the network left behind do so too. Three that stay connected are banned as before.
 - On a single node a new IP that does not fit takes the place of an earlier one, without a ban:
-  with a limit of 2 or more, of the one that sent data or connected the longest ago. The third
-  replacement of an account on a node within 60 seconds is a ban. Only a conflict across nodes
-  gets a handoff. (Before 2026-11-30 a limit exceeded on a single node banned at once.)
+  with a limit of 2 or more, of the one that sent data or connected the longest ago. A limit of N
+  allows 2N replacements of each address family on a node within 60 seconds, two network changes;
+  the next is a ban. Devices beyond a larger limit that rarely open connections are then found
+  later or not at all, but still replace each other. Only a conflict across nodes gets a handoff.
+  (Before 2026-11-30 a limit exceeded on a single node banned at once. Until 2026-12-01 the third
+  replacement was a ban with any limit, which hit dual-stack devices and limits of 2 and more.)
 - The panel is always the newest part: an old panel with a newer node does not occur. A panel and
   nodes that change the `device_handoff_v1` messages are released together.
 - Nodes without handoff keep their own rules, including bans they start themselves while a device of
