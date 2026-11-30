@@ -120,6 +120,8 @@ Made or accepted by the user. Quote them when a review raises the point again; c
 
 - A limit of N means N connected devices, whether or not they send anything. An IPv4 and an IPv6
   address are one device. A newcomer takes precedence over the device it replaces.
+- With a limit of 2 or more, devices already online may go on opening connections while another one
+  moves, which lets the network left behind do so too. Three that stay connected are banned as before.
 - A limit exceeded on a single node bans at once. Only a conflict across nodes gets a handoff.
 - The panel is always the newest part: an old panel with a newer node does not occur. A panel and
   nodes that change the `device_handoff_v1` messages are released together.
@@ -128,6 +130,8 @@ Made or accepted by the user. Quote them when a review raises the point again; c
 - A legacy node is judged by dropping the user briefly, by continued uplink, and by the 20-minute
   residual time. One of two address families disappearing there is not a departure.
 - A second violation while the panel is unreachable replaces the first, and its ban counts from it.
+- A second device that takes another IP every 60 seconds or less, over and over, is not found. It is
+  unrealistic, and a phone that alternates between Wi-Fi and mobile data looks the same.
 - Bans last `device_ban_minutes`, 5 by default. A node whose clock is ahead by more than a whole ban
   can get one punished twice; left as is. The user list shows the status; there is no ban history.
 
