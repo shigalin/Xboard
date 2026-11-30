@@ -129,6 +129,11 @@ Made or accepted by the user. Quote them when a review raises the point again; c
   the account changes networks. The panel does not hide IPs from them.
 - A legacy node is judged by dropping the user briefly, by continued uplink, and by the 20-minute
   residual time. One of two address families disappearing there is not a departure.
+- If the panel takes more than about 25 seconds for a legacy node's traffic report and the response
+  is lost, a single device that moved can be banned. Left as is: it needs a legacy node, and waiting
+  longer would find sharing later. Two reports with the same uplink find it one report later.
+- A client that lost its network gives up its place after about 45 seconds, and its connections are
+  closed after five minutes. 45 seconds was rejected as too short for closing them.
 - A second violation while the panel is unreachable replaces the first, and its ban counts from it.
 - A second device that repeatedly takes another IP before the connected-client check at about
   95 seconds can escape that check. A phone alternating between Wi-Fi and mobile data looks the same.
