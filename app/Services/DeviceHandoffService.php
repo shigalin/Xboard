@@ -570,12 +570,12 @@ class DeviceHandoffService
         }
         foreach (Redis::zrangebyscore($this->index($node->id), '(' . self::now(), '+inf') as $id) {
             if (isset($traffic[$id])) {
-                $this->locked((int) $id, fn () => $this->observeUplink($node, (int) $id));
+                $this->locked((int) $id, fn () => $this->observeUplink($node, (int) $id, (int) $traffic[$id][0]));
             }
         }
     }
 
-    private function observeUplink(Server $node, int $userId): void
+    private function observeUplink(Server $node, int $userId, int $bytes): void
     {
         $now = self::now();
         $state = $this->load($userId);
@@ -585,12 +585,20 @@ class DeviceHandoffService
         if ($user) {
             $state = $this->rememberLimit($userId, $state, $limit, $now);
         }
-        if (!$state || !$user || $now < $state['conflict_at'] + self::SETTLE_MS
-            || $bans->activeDeadline($userId) !== null) {
+        if (!$state || !$user || $bans->activeDeadline($userId) !== null) {
             return;
         }
         $sources = $bans->getAdmissionSources($userId);
         if (self::count($sources) <= $limit) {
+            return;
+        }
+        // A node that did not get the response reports the same traffic again,
+        // together with what came since. The same uplink as in its last report
+        // therefore shows no new one, also if that report was ignored.
+        $resent = ($state['reported'][$node->id] ?? null) === $bytes;
+        $state['reported'][$node->id] = $bytes;
+        if ($resent || $now < $state['conflict_at'] + self::SETTLE_MS) {
+            $this->save($userId, $state, $state['sources'], false);
             return;
         }
         // Traffic accumulates between reports, so the first one can predate the
@@ -902,6 +910,8 @@ class DeviceHandoffService
             // uplink report of each legacy node and the last activity of each IP,
             // at any time and once the change has settled.
             'conflict_at' => $now, 'origin' => $sources, 'uplink' => [], 'active' => [], 'settled' => [],
+            // Uplink bytes in each legacy node's last report.
+            'reported' => [],
             // Legacy node ID => end of its last disconnect and how many were sent.
             'disconnects' => [],
             // Every IP seen during the review.
@@ -915,7 +925,7 @@ class DeviceHandoffService
     {
         return array_replace(
             $this->newState($state['sources'] ?? $sources, $nodeId, $now),
-            ['origin' => $reported, 'known' => self::ips($sources)],
+            ['origin' => $reported, 'known' => self::ips($sources), 'reported' => $state['reported'] ?? []],
             $unresolved ? array_intersect_key($state, [
                 'conflict_at' => 1, 'origin' => 1, 'uplink' => 1, 'active' => 1, 'disconnects' => 1, 'since' => 1, 'known' => 1,
             ]) : []
@@ -996,7 +1006,7 @@ class DeviceHandoffService
             return null;
         }
         // Not in reviews that an earlier version stored.
-        $state += ['since' => 0, 'limit' => null, 'checks' => [], 'answered' => [], 'settled' => [], 'known' => [], 'candidate' => null];
+        $state += ['since' => 0, 'limit' => null, 'checks' => [], 'answered' => [], 'settled' => [], 'known' => [], 'reported' => [], 'candidate' => null];
         return self::wellFormed($state) ? $state : null;
     }
 
@@ -1017,7 +1027,7 @@ class DeviceHandoffService
             'checks' => $byID($all($fields([
                 'live' => $or($byID($all($all($ips)))), 'uplink' => $or($byID($all($all(is_bool(...))))),
             ]))),
-            'answered' => $byID($times), 'uplink' => $byID($times), 'active' => $times, 'settled' => $times,
+            'answered' => $byID($times), 'uplink' => $byID($times), 'reported' => $byID($times), 'active' => $times, 'settled' => $times,
             'origin' => $byID($all($ips)), 'sources' => $byID($all($ips)), 'known' => $ips,
             'disconnects' => $byID($all($fields(['until' => is_int(...), 'tries' => is_int(...)]))),
             'candidate' => $or($fields([

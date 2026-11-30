@@ -1040,6 +1040,108 @@ class DeviceBanTest extends TestCase
         $this->assertSame([], $this->handoffState($user)['settled']);
     }
 
+    public function test_handoff_does_not_take_resent_traffic_for_continued_uplink(): void
+    {
+        // Seconds after the move, uplink, downlink. Banned or not.
+        foreach ([
+            'resent' => [[[40, 100, 5], [100, 100, 5]], false],
+            'resent with downlink since' => [[[40, 100, 5], [100, 100, 50]], false],
+            'resent with uplink since' => [[[40, 100, 5], [100, 101, 5]], true],
+            'less uplink' => [[[40, 100, 5], [100, 1, 5]], true],
+            'resent twice' => [[[40, 100, 5], [100, 100, 5], [160, 100, 5]], false],
+            'resent twice, then uplink' => [[[40, 100, 5], [100, 100, 5], [160, 130, 5]], true],
+            'first before the settle time' => [[[34, 100, 5], [94, 100, 5], [154, 100, 5]], false],
+            'first before the settle time, then uplink' => [[[34, 100, 5], [94, 130, 5], [154, 7, 5]], true],
+            'first before the settle time, resent, then uplink' => [[[34, 100, 5], [94, 100, 5], [154, 30, 5]], false],
+            'too long ago' => [[[40, 100, 5], [100, 100, 5], [230, 130, 5]], false],
+            'no uplink' => [[[40, 100, 5], [100, 0, 50]], false],
+        ] as $case => [$reports, $banned]) {
+            foreach (['report', 'push'] as $api) {
+                $user = $this->makeUser(md5($case . $api) . '@example.com');
+                $user->update(['transfer_enable' => 1 << 30]);
+                [$legacy, $new] = [$this->makeServer(1), $this->makeServer(1)];
+                $this->startLegacyConflict($legacy, $new, $user);
+                $at = 0;
+                foreach ($reports as $index => [$second, $uplink, $downlink]) {
+                    $this->travel($second - $at)->seconds();
+                    $at = $second;
+                    $this->reportHandoffIPs($legacy, $user, ['192.0.2.1'], 2 + $index);
+                    $this->confirmHandoffActivity($new, $user, 9 + $index);
+                    $this->reportExactTraffic($legacy, $user, $uplink, $downlink, $api);
+                }
+                $this->assertSame($banned, isset($this->handoffBans($new)[$user->id]), "{$case}, {$api}");
+            }
+        }
+    }
+
+    public function test_handoff_remembers_resent_traffic_per_node_and_across_a_change_of_limit(): void
+    {
+        $user = $this->makeUser();
+        $user->update(['transfer_enable' => 1 << 30]);
+        [$legacy, $other, $new] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+        $this->startLegacyConflict($legacy, $new, $user);
+        $this->travel(40)->seconds();
+        $this->reportExactTraffic($other, $user, 100, 0);
+        $this->assertSame([], $this->handoffState($user)['reported']);
+        $this->reportExactTraffic($legacy, $user, 100, 0);
+        $this->assertSame([$legacy->id => 100], $this->handoffState($user)['reported']);
+        $user->update(['device_limit' => 2]);
+        $this->reportExactTraffic($legacy, $user, 100, 0);
+        $this->assertSame([], $this->handoffState($user)['uplink']);
+        $user->update(['device_limit' => 1]);
+        $this->travel(10)->seconds();
+        $this->reportExactTraffic($legacy, $user, 100, 0);
+        $state = $this->handoffState($user);
+        $this->assertSame([[], [$legacy->id => 100]], [$state['uplink'], $state['reported']]);
+
+        // A new newcomer starts the checks over, but not what nodes reported.
+        $this->admitHandoff($new, $user, '198.51.100.2', ['198.51.100.2'])->assertOk();
+        $this->assertNotSame($state['id'], $this->handoffState($user)['id']);
+        $this->assertSame([$legacy->id => 100], $this->handoffState($user)['reported']);
+
+    }
+
+    public function test_handoff_tells_the_same_uplink_of_two_legacy_nodes_apart(): void
+    {
+        $user = $this->makeUser();
+        $user->update(['transfer_enable' => 1 << 30]);
+        [$first, $second, $new] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+        $this->enableHandoff($new);
+        $this->reportHandoffIPs($first, $user, ['192.0.2.1'], 1);
+        $this->reportHandoffIPs($second, $user, ['192.0.2.1'], 1);
+        $this->reportHandoffIPs($new, $user, ['198.51.100.2'], 1);
+        $this->travel(40)->seconds();
+        $this->reportExactTraffic($first, $user, 100, 0);
+        $this->reportExactTraffic($second, $user, 100, 0);
+        $state = $this->handoffState($user);
+        $this->assertSame([$first->id, $second->id], array_keys($state['uplink']));
+        $this->assertSame([$first->id => 100, $second->id => 100], $state['reported']);
+    }
+
+    public function test_handoff_malformed_resent_record_affects_only_its_user(): void
+    {
+        $logged = $this->captureBanLogs();
+        [$legacy, $new] = [$this->makeServer(1), $this->makeServer(1)];
+        $users = [$this->makeUser('first@example.com'), $this->makeUser('second@example.com')];
+        $this->enableHandoff($new);
+        foreach ([[$legacy, '192.0.2.1'], [$new, '198.51.100.2']] as [$node, $ip]) {
+            $this->postJson('/api/v2/server/report', $this->auth($node) + [
+                'alive' => [$users[0]->id => [$ip], $users[1]->id => [$ip]], 'device_sequence' => 1, 'device_full_snapshot' => true,
+            ])->assertOk();
+        }
+        $this->travel(40)->seconds();
+        foreach (['text', 5, true, ['x' => 5], [5 => 'x'], [5 => null], [5 => []], [5 => 1.5]] as $bytes => $value) {
+            $state = $this->handoffState($users[0]);
+            Redis::set("device:handoff:user:{$users[0]->id}", json_encode(['reported' => $value] + $state, JSON_THROW_ON_ERROR));
+            $this->postJson('/api/v2/server/report', $this->auth($legacy) + [
+                'traffic' => [$users[0]->id => [$bytes + 1, 0], $users[1]->id => [$bytes + 1, 0]],
+            ])->assertOk();
+            $this->assertSame([$legacy->id => $bytes + 1], $this->handoffState($users[1])['reported'], json_encode($value));
+            Redis::set("device:handoff:user:{$users[0]->id}", json_encode($state, JSON_THROW_ON_ERROR));
+        }
+        $this->assertSame([], $logged->getArrayCopy());
+    }
+
     public function test_handoff_bans_continued_uplink_on_a_legacy_node(): void
     {
         $logged = $this->captureBanLogs();
@@ -3447,7 +3549,14 @@ class DeviceBanTest extends TestCase
         $this->answerHandoff($node, $user, $this->handoffState($user)['id'], $sequence, ['198.51.100.2'], ['198.51.100.2']);
     }
 
+    /** New traffic: its uplink differs from the last report's. */
     private function reportHandoffTraffic(Server $node, User $user, int $uplink, int $downlink, string $api = 'report'): void
+    {
+        static $reports = 0;
+        $this->reportExactTraffic($node, $user, $uplink > 0 ? $uplink + ++$reports % 2 : 0, $downlink, $api);
+    }
+
+    private function reportExactTraffic(Server $node, User $user, int $uplink, int $downlink, string $api = 'report'): void
     {
         $traffic = [$user->id => [$uplink, $downlink]];
         if ($api === 'push') {

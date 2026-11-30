@@ -411,7 +411,10 @@ Two further signals ban whichever node triggers them:
   With the default 60-second push interval this takes at most about 155 seconds of
   continuous use. An IP on a handoff node whose client is connected counts as active.
   Traffic is per user, so if any of the node's IPs would fit the
-  limit, this signal does not ban.
+  limit, this signal does not ban. A node that did not get the panel's response reports
+  the same traffic again, so a report with exactly the uplink of the node's last one
+  during the conflict, counted or not, shows no new uplink. Sharing with the same uplink
+  in two reports in a row is found a report later.
 - Residual time. If the count still exceeds the limit using only IPs observed at
   least 1,200 seconds after the conflict began, and a legacy node reports one of
   them, the next handoff answer bans.
