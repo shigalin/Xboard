@@ -2968,6 +2968,41 @@ class DeviceBanTest extends TestCase
         }
     }
 
+    public function test_handoff_restarts_for_a_new_ipv4_address_after_earlier_ipv6_addresses_left(): void
+    {
+        $user = $this->makeUser();
+        $user->update(['device_limit' => 2]);
+        [$a, $b, $c] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+        $this->freezeTime();
+        $this->enableHandoff($a, $b, $c);
+        $this->reportHandoffIPs($a, $user, ['2001:db8::1'], 1);
+        $this->reportHandoffIPs($b, $user, ['2001:db8::2'], 1);
+        $this->reportHandoffIPs($c, $user, ['2001:db8::3'], 1);
+        $before = $this->handoffState($user);
+
+        $this->travelHandoff($user, 70);
+        $this->reportHandoffIPs($a, $user, ['192.0.2.1'], 2);
+        $this->reportHandoffIPs($b, $user, ['192.0.2.2'], 2);
+        $this->reportHandoffIPs($c, $user, [], 2);
+        $this->travelHandoff($user, 90);
+        $this->reportHandoffIPs($c, $user, ['192.0.2.3'], 3);
+
+        $this->travelTo(\Illuminate\Support\Carbon::createFromTimestampMs($before['started_at'] + 95000));
+        foreach ([[$a, '192.0.2.1'], [$b, '192.0.2.2'], [$c, '192.0.2.3']] as [$node, $ip]) {
+            $this->answerHandoff($node, $user, $before['id'], ++$this->checkSequence, [$ip], [], [$ip]);
+        }
+        $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id));
+        $this->assertNotSame($before['id'], $this->handoffState($user)['id']);
+
+        // Three clients still connected at the new deadline do exceed the limit.
+        $this->checkHandoff($user, 95, [
+            [$a, ['192.0.2.1'], [], ['192.0.2.1']],
+            [$b, ['192.0.2.2'], [], ['192.0.2.2']],
+            [$c, ['192.0.2.3'], [], ['192.0.2.3']],
+        ]);
+        $this->assertIsInt(app(DeviceBanService::class)->activeDeadline($user->id));
+    }
+
     public function test_handoff_restart_by_an_answer_wakes_the_nodes_and_keeps_the_candidates(): void
     {
         $pushes = $this->capturePushes();

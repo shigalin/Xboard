@@ -869,12 +869,16 @@ class DeviceHandoffService
      */
     private function noticeArrivals(array $state, array $sources, int $nodeId, int $limit, int $now): array
     {
-        $new = array_diff(self::ips($sources), $state['known']);
+        $online = self::ips($sources);
+        $new = array_diff($online, $state['known']);
         if ($new === [] || count($state['known']) >= self::KNOWN_MAX) {
             return $state;
         }
         $known = [...$state['known'], ...array_values($new)];
-        if (self::count($sources) > $limit && self::count([$known]) > self::count([$state['known']])
+        // Earlier addresses can rule out a return to a known IP, but they no
+        // longer count towards the address families of the current conflict.
+        $count = DeviceStateService::countDevices($online);
+        if ($count > $limit && $count > DeviceStateService::countDevices(array_diff($online, $new))
             && $this->allCapable(array_keys(array_filter($sources, static fn (array $ips) => array_intersect($new, $ips) !== [])))) {
             $state = array_replace(
                 $this->startOver($state, true, $sources, $sources, $nodeId, $now),
