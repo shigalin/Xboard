@@ -236,6 +236,14 @@ replaced IP out of the local IPs it sends, and a refusal costs the earlier devic
 nothing. A node without a handoff panel replaces in the same way. Legacy nodes ban
 at once, as before.
 
+A limit change starts a new replacement window and invalidates earlier approvals.
+After a decrease, an IP already connected on the node keeps its place when admitted,
+and closing excess IPs then does not count as a replacement. If existing addresses of
+the other family exceed the new limit, the node refuses a new IP until that family fits
+again, without disconnecting or banning the account. If local replacement or a remote
+snapshot changes during the wait, the answer must cover the new set to authorize the
+replacement.
+
 A node sends one request for connections that ask the same question (user, IP and
 the node's other local IPs) and gives them all the answer. A connection that
 closes does not cancel the request for the others. Once approved, a connection still
