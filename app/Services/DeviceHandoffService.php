@@ -81,24 +81,26 @@ class DeviceHandoffService
      */
     public function admit(Server $node, int $userId, string $ip, array $local): array
     {
-        $user = ServerService::getAvailableUsers($node, [$userId])->first();
-        if (!$user) {
-            return ['decision' => 'deny'];
-        }
-        $this->rememberCapability($node->id, true);
-        $limit = (int) $user->device_limit;
         $ip = DeviceStateService::normalizeIP($ip);
         $local = array_values(array_unique(array_map(DeviceStateService::normalizeIP(...), $local)));
         $open = in_array($ip, $local, true);
         $local = array_values(array_unique([...$local, $ip]));
 
-        return $this->locked($userId, function () use ($node, $userId, $limit, $ip, $local, $open) {
+        return $this->locked($userId, function () use ($node, $userId, $ip, $local, $open) {
+            $user = ServerService::getAvailableUsers($node, [$userId])->first();
+            if (!$user) {
+                return ['decision' => 'deny'];
+            }
+            $this->rememberCapability($node->id, true);
+            $limit = max(0, (int) $user->device_limit);
+            $now = self::now();
+            $state = $this->rememberLimit($userId, $this->load($userId), $limit, $now);
+
             $bans = app(DeviceBanService::class);
             if (($until = $bans->activeDeadline($userId)) !== null) {
                 return ['decision' => 'deny', 'ban_until' => $until];
             }
-            if ($limit <= 0) {
-                $this->forget($userId, $this->load($userId));
+            if ($limit === 0) {
                 return ['decision' => 'allow'];
             }
             if (DeviceStateService::countDevices($local) > $limit) {
@@ -108,10 +110,7 @@ class DeviceHandoffService
             $reported = $bans->getAdmissionSources($userId);
             $sources = $reported;
             $sources[$node->id] = $local;
-            $state = $this->load($userId);
-            $now = self::now();
             $count = self::count($sources);
-            $state = $state ? self::underLimit($state, $limit, $now) : null;
             $missing = $state ? $this->missingLegacy($state, $reported, $now) : [];
             $extra = $this->candidate($state, $sources, $now);
             if ($extra && $missing === [] && !in_array($ip, self::slot($extra), true)
@@ -191,6 +190,40 @@ class DeviceHandoffService
         }) ?: ['decision' => 'wait', 'remaining_ms' => 100];
     }
 
+    /** Persist a reported user's current limit even if its IPs fit. */
+    public function reviewLimits(Server $node, array $limits): void
+    {
+        $contended = [];
+        foreach (array_chunk($limits, 100, true) as $chunk) {
+            $ids = array_keys($chunk);
+            $states = Redis::mget(array_map($this->key(...), $ids));
+            foreach ($ids as $index => $userId) {
+                $value = $states[$index];
+                $state = is_string($value) ? json_decode($value, true) : null;
+                $observed = max(0, (int) $chunk[$userId]);
+                if (!is_array($state) || ($state['limit'] ?? null) === $observed) {
+                    continue;
+                }
+                if (!$this->locked($userId, function () use ($node, $userId, $observed) {
+                    $state = $this->load($userId);
+                    if ($state && $state['limit'] !== $observed) {
+                        // The report's user lookup happened before the lock.
+                        $user = ServerService::getAvailableUsers($node, [$userId])->first();
+                        if ($user) {
+                            $this->rememberLimit($userId, $state, max(0, (int) $user->device_limit), self::now());
+                        }
+                    }
+                    return true;
+                })) {
+                    $contended[] = $userId;
+                }
+            }
+        }
+        if ($contended !== []) {
+            app(DeviceStateService::class)->retryDeviceCheck($contended);
+        }
+    }
+
     /**
      * Periodic reports can be the first place a cross-node conflict is seen.
      * Returns false when a node using the old API reports an IP that was not
@@ -209,7 +242,8 @@ class DeviceHandoffService
             $reviewed = true;
             $now = self::now();
             $before = $this->load($userId);
-            $state = $before ? $this->noticeArrivals($before, $sources, $nodeId, $limit, $now) : $this->newState($sources, $nodeId, $now);
+            $state = $before ? $this->noticeArrivals($before, $sources, $nodeId, $limit, $now)
+                : array_replace($this->newState($sources, $nodeId, $now), ['limit' => $limit]);
             if ($state !== $before || array_diff_key($sources, $state['sources']) !== []) {
                 $state['woken_at'] = $now;
                 if ($candidate = $this->candidate($state, $sources, $now)) {
@@ -336,6 +370,15 @@ class DeviceHandoffService
             // A user this node may not serve says nothing about the account.
             if (!$state || $state['id'] !== $id || !isset($state['sources'][$node->id]) || $limit === null) {
                 return;
+            }
+            if ($state['limit'] !== $limit) {
+                // The batch lookup was before the lock. A simultaneous answer
+                // may already have observed a newer limit.
+                $user = ServerService::getAvailableUsers($node, [$userId])->first();
+                if (!$user) {
+                    return;
+                }
+                $limit = max(0, (int) $user->device_limit);
             }
             $bans = app(DeviceBanService::class);
             // Without a limit there is no conflict. One that is set again later
@@ -530,11 +573,10 @@ class DeviceHandoffService
         $now = self::now();
         $state = $this->load($userId);
         $user = ServerService::getAvailableUsers($node, [$userId])->first();
-        $limit = (int) ($user->device_limit ?? 0);
+        $limit = max(0, (int) ($user->device_limit ?? 0));
         $bans = app(DeviceBanService::class);
-        if ($state && $user && $limit <= 0) {
-            $this->forget($userId, $state);
-            return;
+        if ($user) {
+            $state = $this->rememberLimit($userId, $state, $limit, $now);
         }
         if (!$state || !$user || $now < $state['conflict_at'] + self::SETTLE_MS
             || $bans->activeDeadline($userId) !== null) {
@@ -544,7 +586,6 @@ class DeviceHandoffService
         if (self::count($sources) <= $limit) {
             return;
         }
-        $state = self::underLimit($state, $limit, $now);
         // Traffic accumulates between reports, so the first one can predate the
         // IP change. It only marks the start of the interval the next one covers.
         $previous = $state['uplink'][$node->id] ?? 0;
@@ -687,6 +728,20 @@ class DeviceHandoffService
             $state = self::withoutEvidence($state, $now);
         }
         return array_replace($state, ['limit' => $limit]);
+    }
+
+    /** Called with the user's lock held, including when the caller exits early. */
+    private function rememberLimit(int $userId, ?array $state, int $limit, int $now): ?array
+    {
+        if ($limit === 0) {
+            $this->forget($userId, $state);
+            return null;
+        }
+        if ($state && $state['limit'] !== $limit) {
+            $state = self::underLimit($state, $limit, $now);
+            $this->save($userId, $state, $state['sources'], false);
+        }
+        return $state;
     }
 
     /**

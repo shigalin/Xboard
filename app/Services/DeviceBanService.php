@@ -193,8 +193,10 @@ class DeviceBanService
             if ($node === null) {
                 return;
             }
-            $limits = ServerService::getAvailableUsers($node, $userIds)
-                ->where('device_limit', '>', 0)->pluck('device_limit', 'id')->all();
+            $limits = ServerService::getAvailableUsers($node, $userIds)->pluck('device_limit', 'id')->all();
+            $handoff = app(DeviceHandoffService::class);
+            $handoff->reviewLimits($node, $limits);
+            $limits = array_filter($limits, static fn ($limit) => $limit > 0);
 
             $overLimit = [];
             $details = [];
@@ -207,7 +209,7 @@ class DeviceBanService
                     }
                     $localCounts = array_map(DeviceStateService::countDevices(...), $sources);
                     if (max($localCounts) <= $limits[$id]
-                        && app(DeviceHandoffService::class)->reviewReported($id, (int) $nodeId, $sources, (int) $limits[$id])) {
+                        && $handoff->reviewReported($id, (int) $nodeId, $sources, (int) $limits[$id])) {
                         continue;
                     }
                     $overLimit[$id] = 0;

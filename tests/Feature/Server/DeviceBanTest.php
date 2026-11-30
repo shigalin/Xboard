@@ -1824,6 +1824,51 @@ class DeviceBanTest extends TestCase
         }
     }
 
+    public function test_handoff_forgets_evidence_when_an_early_return_observes_a_changed_limit(): void
+    {
+        foreach ([
+            'control' => 2, 'denied admission' => 1, 'legacy traffic' => 4,
+            'REST within limit' => 4, 'REST over limit' => 1, 'WebSocket unlimited' => 0,
+        ] as $path => $limit) {
+            $this->travelBack();
+            $user = $this->makeUser('observed-' . crc32($path) . '@example.com');
+            $user->update(['device_limit' => 2]);
+            [$a, $b, $c, $d, $legacy] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+            $this->freezeTime();
+            $this->enableHandoff($a, $b, $c, $d);
+            $this->reportHandoffIPs($a, $user, ['192.0.2.1'], 1);
+            $this->reportHandoffIPs($legacy, $user, ['192.0.2.1'], 1);
+            $this->reportHandoffIPs($b, $user, ['192.0.2.2'], 1);
+            $this->admitHandoff($c, $user, '192.0.2.3')->assertJsonPath('decision', 'wait');
+            $this->travel(2)->seconds();
+            $this->admitHandoff($c, $user, '192.0.2.3')->assertJsonPath('decision', 'allow');
+            $this->reportHandoffIPs($c, $user, ['192.0.2.3'], 1);
+            $sample = [
+                [$a, ['192.0.2.1'], ['192.0.2.1']],
+                [$b, ['192.0.2.2'], ['192.0.2.2']],
+                [$c, ['192.0.2.3'], ['192.0.2.3']],
+            ];
+            $this->checkHandoff($user, 65, $sample);
+            $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id), $path);
+            $this->travelHandoff($user, 70);
+            $user->update(['device_limit' => $limit]);
+
+            $sameDevice = ['192.0.2.1', '2001:db8::1'];
+            match ($path) {
+                'denied admission' => $this->admitHandoff($d, $user, '192.0.2.4')->assertJsonPath('decision', 'deny'),
+                'legacy traffic' => $this->reportHandoffTraffic($legacy, $user, 100, 0),
+                'REST within limit', 'REST over limit' => $this->reportHandoffIPs($a, $user, $sameDevice, ++$this->checkSequence),
+                'WebSocket unlimited' => NodeEventHandlers::handleDeviceReport($this->createMock(TcpConnection::class), $a->id, [
+                    'devices' => [$user->id => $sameDevice], 'device_sequence' => ++$this->checkSequence,
+                ]),
+                'control' => null,
+            };
+            $user->update(['device_limit' => 2]);
+            $this->checkHandoff($user, 95, $sample);
+            $this->assertSame($path === 'control', app(DeviceBanService::class)->activeDeadline($user->id) !== null, $path);
+        }
+    }
+
     public function test_handoff_late_answer_does_not_restore_activity_from_before_a_changed_limit(): void
     {
         [$user, $legacy, $a, $b] = $this->startLegacyReview('late-limit', 1000);
