@@ -71,6 +71,10 @@ class DeviceBanService
             BestEffortLog::write('warning', 'Could not load device bans for the user list', ['error' => $error::class]);
             return [];
         }
+        if (!is_array($deadlines) || count($deadlines) !== count($userIds)) {
+            BestEffortLog::write('warning', 'Incomplete device ban lookup for the user list');
+            return [];
+        }
         $now = (int) floor(microtime(true) * 1000);
         $active = array_filter(array_combine($userIds, $deadlines), static fn ($until) => is_numeric($until) && $until > $now);
         return array_map(static fn ($until) => (int) ceil($until / 1000), $active);

@@ -183,6 +183,14 @@ class AdminListTrafficTest extends TestCase
         } finally {
             Redis::swap($redis);
         }
+        foreach ([false, [$now + 60000]] as $incomplete) {
+            Redis::shouldReceive('pipeline')->once()->andReturn($incomplete);
+            try {
+                $this->assertSame([], app(\App\Services\DeviceBanService::class)->activeUntil([$active->id, $ended->id]));
+            } finally {
+                Redis::swap($redis);
+            }
+        }
     }
 
     public function test_ban_duration_setting_is_validated_saved_and_returned(): void
