@@ -330,8 +330,11 @@ class DeviceHandoffService
     {
         $deadline = hrtime(true) + self::ANSWER_WAIT_MS * 1000000;
         $users = ServerService::getAvailableUsers($node, array_column($answers, 'user_id'))->keyBy('id');
-        if (self::relayed($node)) {
-            $answers = array_map(static fn (array $answer) => ['live' => []] + $answer, $answers);
+        if (Server::where('parent_id', $node->id)->exists()) {
+            $acceptsHeaders = self::configuredForProxyHeaders($node);
+            $answers = array_map(static fn (array $answer) => [
+                'live' => $acceptsHeaders ? array_values(array_intersect($answer['live'], $answer['proxy_live'] ?? [])) : [],
+            ] + $answer, $answers);
         }
         while (true) {
             $answers = array_filter($answers, fn (array $answer) => !$this->answer(
@@ -353,11 +356,15 @@ class DeviceHandoffService
      * the relay's own connection looks like a client's, and stays open after
      * the client is gone.
      */
-    private static function relayed(Server $node): bool
+    private static function configuredForProxyHeaders(Server $node): bool
     {
         $network = data_get($node->protocol_settings, 'network_settings');
-        return !data_get($network, 'acceptProxyProtocol') && empty(data_get($network, 'proxyProtocolTrustedIPs'))
-            && Server::where('parent_id', $node->id)->exists();
+        $trusted = data_get($network, 'proxyProtocolTrustedIPs');
+        // The node accepts a JSON boolean and a list of strings. An older
+        // stored value such as "false" does not turn on PROXY headers.
+        return data_get($network, 'acceptProxyProtocol') === true
+            || (is_array($trusted) && $trusted !== [] && array_is_list($trusted)
+                && array_filter($trusted, is_string(...)) === $trusted);
     }
 
     /** Returns false only when another request holds the user's lock. */

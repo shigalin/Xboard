@@ -316,11 +316,14 @@ Nothing is known about the client, and `live` omits the IP, when:
 - an XUDP flow outlives the connection that carried it, or the node cannot read socket
   diagnostics.
 
-The panel also ignores `live` from a node with child nodes unless the node accepts PROXY
-headers (`acceptProxyProtocol` or `proxyProtocolTrustedIPs`): a relay without them looks
-like a client and stays connected after the client is gone. A relay that is not
-configured as a child node cannot be recognized, so a network change behind one is
-banned like sharing.
+At a node with child nodes, a relay without PROXY headers looks like a client and
+stays connected after the client is gone. The panel uses only the IPs also reported
+in `proxy_live` for such a node, and only while the node has PROXY headers configured
+(`acceptProxyProtocol` or `proxyProtocolTrustedIPs`). Each of those IPs has a live
+connection on a listener that actually enabled the headers. This applies to both
+the active listener and listeners still draining from an earlier configuration.
+A relay that is not configured as a child node cannot be recognized, so a network
+change behind one is banned like sharing.
 
 For these IPs client data counts instead. Data belongs to one check by its own time: sent
 after the check before it ended and before it ends itself, for the first check more than

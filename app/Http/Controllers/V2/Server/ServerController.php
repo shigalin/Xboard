@@ -72,6 +72,8 @@ class ServerController extends Controller
                 'active.*.idle_ms' => 'required|integer|min:0',
                 'live' => 'present|array|max:' . self::MAX_IPS,
                 'live.*' => 'required|ip',
+                'proxy_live' => 'sometimes|array|max:' . self::MAX_IPS,
+                'proxy_live.*' => 'required|ip',
             ]);
             if ($validator->fails()) {
                 $errors = $validator;

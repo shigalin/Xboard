@@ -2171,11 +2171,19 @@ class DeviceBanTest extends TestCase
     {
         foreach ([
             'children' => [true, null, false], 'no children' => [false, null, true],
-            'trusted relays' => [true, ['proxyProtocolTrustedIPs' => ['192.0.2.100']], true],
-            'relays only' => [true, ['acceptProxyProtocol' => true], true],
+            'trusted relays' => [true, ['proxyProtocolTrustedIPs' => ['192.0.2.100']], true, ['192.0.2.1']],
+            'relays only' => [true, ['acceptProxyProtocol' => true], true, ['192.0.2.1']],
+            'disabled proxy headers' => [true, ['acceptProxyProtocol' => false], false],
+            'configured but listener did not enable headers' => [true, ['acceptProxyProtocol' => true], false],
+            'different IP used a header-aware listener' => [true, ['acceptProxyProtocol' => true], false, ['192.0.2.2']],
+            'quoted false' => [true, ['acceptProxyProtocol' => 'false'], false],
+            'integer instead of boolean' => [true, ['acceptProxyProtocol' => 1], false],
             'empty list' => [true, ['proxyProtocolTrustedIPs' => []], false],
+            'string instead of trusted list' => [true, ['proxyProtocolTrustedIPs' => '192.0.2.100'], false],
+            'invalid member' => [true, ['proxyProtocolTrustedIPs' => ['192.0.2.100', 42]], false],
             'malformed' => [true, 'x', false],
-        ] as $case => [$child, $network, $trusted]) {
+        ] as $case => $fixture) {
+            [$child, $network, $trusted] = $fixture;
             [$user, $a, $b] = $this->startHandoff('relay-' . crc32($case));
             if ($child) {
                 $this->makeServer(1)->update(['parent_id' => $a->id]);
@@ -2184,7 +2192,10 @@ class DeviceBanTest extends TestCase
             $settings['network_settings'] = $network;
             \Illuminate\Support\Facades\DB::table('v2_server')->where('id', $a->id)->update(['protocol_settings' => json_encode($settings)]);
             foreach ([95, 125] as $at) {
-                $this->checkHandoff($user, $at, [[$a, ['192.0.2.1'], [], ['192.0.2.1']], [$b, ['198.51.100.2'], [], ['198.51.100.2']]]);
+                $this->checkHandoff($user, $at, [
+                    [$a, ['192.0.2.1'], [], ['192.0.2.1'], $fixture[3] ?? null],
+                    [$b, ['198.51.100.2'], [], ['198.51.100.2']],
+                ]);
             }
             $this->assertSame($trusted, isset($this->handoffBans($a)[$user->id]), $case);
         }
@@ -3389,14 +3400,15 @@ class DeviceBanTest extends TestCase
         $this->travelTo(\Illuminate\Support\Carbon::createFromTimestampMs($this->handoffState($user)['started_at'] + (int) round($seconds * 1000)));
     }
 
-    /** @param list<array{0: Server, 1: list<string>, 2: array, 3?: list<string>}> $answers node, open IPs, active IPs and IPs with connected clients */
+    /** @param list<array{0: Server, 1: list<string>, 2: array, 3?: list<string>, 4?: list<string>|null}> $answers node, open IPs, active IPs, connected clients and connected clients on listeners with PROXY headers */
     private function checkHandoff(User $user, float $seconds, array $answers): void
     {
         foreach ($answers as $answer) {
             [$node, $ips, $active] = $answer;
             if (Redis::exists("device:handoff:user:{$user->id}")) {
                 $this->travelHandoff($user, $seconds);
-                $this->answerHandoff($node, $user, $this->handoffState($user)['id'], ++$this->checkSequence, $ips, $active, $answer[3] ?? []);
+                $this->answerHandoff($node, $user, $this->handoffState($user)['id'], ++$this->checkSequence, $ips, $active, $answer[3] ?? [],
+                    proxyLive: $answer[4] ?? null);
             }
         }
     }
@@ -3496,13 +3508,14 @@ class DeviceBanTest extends TestCase
      * @param float $late seconds since the node sampled, at the earliest
      * @param float $error seconds that it can have been later
      */
-    private function answerHandoff(Server $node, User $user, string $check, int $sequence, array $ips, array $active, array $live = [], float $late = 0, float $error = 0): void
+    private function answerHandoff(Server $node, User $user, string $check, int $sequence, array $ips, array $active, array $live = [], float $late = 0, float $error = 0, ?array $proxyLive = null): void
     {
         $sampled = now()->getTimestampMs() - (int) round($late * 1000);
         $active = array_is_list($active) ? array_fill_keys($active, 0) : $active;
         $active = array_map(fn ($ip, $idle) => ['ip' => $ip, 'idle_ms' => $idle], array_keys($active), $active);
         $this->postJson('/api/v2/server/device-handoff', $this->auth($node) + ['sampled_error_ms' => (int) round($error * 1000), 'sampled_ms' => $sampled, 'answers' => [[
             'id' => $check, 'user_id' => $user->id, 'sequence' => $sequence, 'ips' => $ips, 'active' => $active, 'live' => $live,
+            ...($proxyLive === null ? [] : ['proxy_live' => $proxyLive]),
         ]]])->assertOk();
     }
 
