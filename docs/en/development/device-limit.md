@@ -286,8 +286,11 @@ unanswered keepalives or retransmissions, is away. It may only have lost its net
 a while, so its connection stays open, but from the node's next check, at most 30 seconds
 later, the connection no longer holds its IP: the IP is not reported, does not count
 towards the limit and is not in `live`. The node notices within 30 seconds that a client
-returned. Until then what it sends is not counted. If its IP still fits the limit, on
-the node and with the panel snapshot, the connection goes on and holds the IP again.
+returned. Until then what it sends is not counted. If its IP still fits the user's
+current limit, on the node and with the panel snapshot, the connection goes on and holds
+the IP again. IPs that are away on the node do not count, also if the snapshot still lists
+them. In one check, the clients that left are dealt with before those that returned, and
+of these the one whose connection is newest takes a place first.
 Otherwise another device took the place meanwhile, and the node closes the connection
 without a ban. The same goes for an away connection that the kernel no longer lists as
 established, about which nothing is known. It is closed once the client has been silent for
