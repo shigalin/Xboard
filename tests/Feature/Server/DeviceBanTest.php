@@ -1145,6 +1145,11 @@ class DeviceBanTest extends TestCase
             'first before the settle time, resent, then uplink' => [[[34, 100, 5], [94, 100, 5], [154, 30, 5]], false],
             'too long ago' => [[[40, 100, 5], [100, 100, 5], [230, 130, 5]], false],
             'no uplink' => [[[40, 100, 5], [100, 0, 50]], false],
+            'fresh equal uplink after a downlink-only report' => [[[40, 100, 5], [100, 0, 50], [160, 100, 5]], true],
+            'local snapshot briefly missing at the downlink report' => [[[40, 100, 5], [100, 0, 50, true], [160, 100, 5]], true],
+            'same uplink after a report without any traffic' => [[[40, 100, 5], [100, 0, 0], [160, 100, 5]], false],
+            'same uplink after an invalid fractional downlink report' => [[[40, 100, 5], [100, 0, 0.5], [160, 100, 5]], false],
+            'same uplink after an invalid fractional uplink report' => [[[40, 100, 5], [100, 0.5, 50], [160, 100, 5]], false],
         ] as $case => [$reports, $banned]) {
             foreach (['report', 'push'] as $api) {
                 $user = $this->makeUser(md5($case . $api) . '@example.com');
@@ -1152,11 +1157,15 @@ class DeviceBanTest extends TestCase
                 [$legacy, $new] = [$this->makeServer(1), $this->makeServer(1)];
                 $this->startLegacyConflict($legacy, $new, $user);
                 $at = 0;
-                foreach ($reports as $index => [$second, $uplink, $downlink]) {
+                foreach ($reports as $index => $report) {
+                    [$second, $uplink, $downlink] = $report;
                     $this->travel($second - $at)->seconds();
                     $at = $second;
                     $this->reportHandoffIPs($legacy, $user, ['192.0.2.1'], 2 + $index);
                     $this->confirmHandoffActivity($new, $user, 9 + $index);
+                    if ($report[3] ?? false) {
+                        Redis::hdel("user_devices:{$user->id}", "{$new->id}:198.51.100.2");
+                    }
                     $this->reportExactTraffic($legacy, $user, $uplink, $downlink, $api);
                 }
                 $this->assertSame($banned, isset($this->handoffBans($new)[$user->id]), "{$case}, {$api}");
@@ -3646,7 +3655,7 @@ class DeviceBanTest extends TestCase
         $this->reportExactTraffic($node, $user, $uplink > 0 ? $uplink + ++$reports % 2 : 0, $downlink, $api);
     }
 
-    private function reportExactTraffic(Server $node, User $user, int $uplink, int $downlink, string $api = 'report'): void
+    private function reportExactTraffic(Server $node, User $user, int|float $uplink, int|float $downlink, string $api = 'report'): void
     {
         $traffic = [$user->id => [$uplink, $downlink]];
         if ($api === 'push') {

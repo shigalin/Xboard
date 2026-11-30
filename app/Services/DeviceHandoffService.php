@@ -564,7 +564,7 @@ class DeviceHandoffService
      */
     public function observeTraffic(Server $node, array $traffic): void
     {
-        $traffic = array_filter($traffic, static fn (array $bytes) => $bytes[0] > 0);
+        $traffic = array_filter($traffic, static fn (array $bytes) => (int) $bytes[0] > 0 || ($bytes[0] == 0 && (int) $bytes[1] > 0));
         if ($traffic === [] || $this->allCapable([$node->id])) {
             return;
         }
@@ -586,6 +586,15 @@ class DeviceHandoffService
             $state = $this->rememberLimit($userId, $state, $limit, $now);
         }
         if (!$state || !$user || $bans->activeDeadline($userId) !== null) {
+            return;
+        }
+        if ($bytes === 0) {
+            // Downlink-only reports separate positive uplink totals even if a
+            // node's IPs are temporarily missing while it reconnects.
+            if (isset($state['reported'][$node->id])) {
+                unset($state['reported'][$node->id]);
+                $this->save($userId, $state, $state['sources'], false);
+            }
             return;
         }
         $sources = $bans->getAdmissionSources($userId);
