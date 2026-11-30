@@ -246,11 +246,14 @@ the node makes up for it a second later, then after 2, 4, 8, 16 and at most 32 s
 Instants less than a second apart are answered together, and a node follows
 wakes at most every 0.2 seconds. It reads the connections of these users at once and
 sends the answers in requests of at most 128 users without waiting for them before the
-next check, up to 32 samples at a time. Each carries the time of the sample by the
-panel's clock: `sampled_ms` at the earliest and up to `sampled_error_ms` later, which is
+next check. At most 32 requests run at once per node and up to four carry the same
+sample. Each carries the sample's time by the panel's clock, `sampled_ms` at the earliest
+and up to `sampled_error_ms` later, which is
 how long the request for the list and the reading took. The panel dates everything in an answer by `sampled_ms`, not by its
 arrival, including the observation of the IPs. A sample was taken before its answer
-arrived, whatever it says. A failed request does not hold back the ones after it.
+arrived, whatever it says. A slow or failed request only occupies one of the
+sample's four workers for up to three seconds. If the panel remains slow across
+all workers, queued batches can still miss the evidence deadline.
 
 A sample belongs to the check during which it was certainly taken, or to none; the first
 check is at 65 seconds. An answer about a check that ended more than 45 seconds ago is too
@@ -274,8 +277,9 @@ identified by the node's port and the client's address and port, so connections 
 drain on an earlier port after a change are still recognized: a change of the port, or
 of the transport from or to plain TCP, replaces the kernel instance, and the earlier one
 keeps its own. Nothing is known about a client that is connected to several addresses of
-the node from one port. Nodes send TCP keepalives
-after 30 idle seconds, every 10 seconds, and a client that answered within 45 seconds is
+the node from one port. The generated TCP listeners send keepalives after 30 idle
+seconds and then every 10 seconds. Mieru's TCP listener uses the Go runtime's defaults.
+A client that answered within 45 seconds is
 connected. The client's system answers, so a phone that is asleep or an app in the
 background is connected too. A connection whose client has been silent longer, with at
 least two unanswered keepalives or retransmissions, is dead: the node closes it at its
@@ -311,10 +315,13 @@ Nothing is known about the client, and `live` omits the IP, when:
 - the protocol or the flow uses UDP underneath: Hysteria, TUIC, Mieru with UDP
   transport, or native Shadowsocks or SOCKS UDP. What the client sends through the
   tunnel does not matter: UDP carried by VMess, VLESS, Trojan, AnyTLS, Snell, Mieru with
-  TCP transport, or by Xray over TCP, is tied to its TCP connection. Naive is left out
-  because it serves HTTP/2 and HTTP/3 together;
+  TCP transport, by Xray over TCP, or by sing-box's Shadowsocks and SOCKS UDP-over-TCP,
+  is tied to its TCP connection. Naive is left out because it serves HTTP/2 and HTTP/3
+  together;
 - an XUDP flow outlives the connection that carried it, or the node cannot read socket
-  diagnostics.
+  diagnostics;
+- the TCP client has closed its write side. The server cannot tell from that state
+  alone whether the client can still receive data or has closed the connection.
 
 At a node with child nodes, a relay without PROXY headers looks like a client and
 stays connected after the client is gone. The panel uses only the IPs also reported
@@ -448,4 +455,4 @@ group, can therefore trigger either source if the count exceeds the limit.
 
 ## Conclusion
 
-This design provides a robust and efficient solution for managing online device limits while maintaining good performance and user experience. Regular monitoring and updates will ensure the system remains effective and secure. 
+This design provides a robust and efficient solution for managing online device limits while maintaining good performance and user experience. Regular monitoring and updates will ensure the system remains effective and secure.
