@@ -2961,6 +2961,8 @@ class DeviceBanTest extends TestCase
             $this->admitHandoff($c, $user, $second)->assertExactJson(['decision' => 'wait', 'remaining_ms' => 1000]);
             $this->travel(1)->seconds();
             $this->assertSame(['allow', 'allow', 'allow'], [$ask($b, $first), $ask($c, $second), $ask($b, $second, [$first])]);
+            $this->admitHandoff($b, $user, $first)->assertJsonPath('companion_ip', $second);
+            $this->admitHandoff($c, $user, $second)->assertJsonPath('companion_ip', $first);
             $this->reportHandoffIPs($b, $user, [$first, $second], 1);
             $this->reportHandoffIPs($c, $user, [$second], 1);
 

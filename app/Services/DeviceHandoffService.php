@@ -184,7 +184,10 @@ class DeviceHandoffService
             }
             $this->save($userId, $state, $sources, $wake);
             if (!$conflict || $now >= $state['candidate']['allow_at']) {
-                return ['decision' => 'allow'];
+                $other = $state['candidate']['also'] ?? null;
+                return $other === null
+                    ? ['decision' => 'allow']
+                    : ['decision' => 'allow', 'companion_ip' => $ip === $other ? $state['candidate']['ip'] : $other];
             }
             return ['decision' => 'wait', 'remaining_ms' => $state['candidate']['allow_at'] - $now];
         }) ?: ['decision' => 'wait', 'remaining_ms' => 100];

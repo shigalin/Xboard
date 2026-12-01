@@ -251,19 +251,25 @@ again, without a ban. An XUDP session the new IP tried to continue stays open wh
 is, and a refused stream of a Mux connection does not end the others. An answer that has IPs of
 this node closed, for a replacement or after a decrease, counts only if the IPs that
 stay open are the ones it was asked about and no remote IP appeared, or left and
-returned, during the wait. Otherwise the node asks again. A connection that closes
-nothing needs no second answer, so the two addresses of a device do not invalidate each
-other's.
+returned, during the wait. Otherwise the node asks again. If nothing needs closing,
+the other address of a device may appear without a new request when it does not
+raise the approved combined count. For an address first seen on another node,
+the approval must identify it as the companion. A new competing IP, a returned
+remote address or a higher count requires a fresh answer. This still applies
+if REST has answered the handoff while WebSocket is disconnected. Ordinary
+connections admitted without a panel request use only local limits then.
 
 A node sends one request for connections that ask the same question (user, IP and
 the node's other local IPs) and gives them all the answer. A connection that
 closes does not cancel the request for the others. Once approved, a connection still
 has to fit the current local limit. A stricter limit requires a fresh panel decision
 if the current snapshot still conflicts. An approval lets the IP open
-more connections on that node without asking again while it has one open and the
-panel lists no IP, other than the node's own, that was unknown when the request
-started. An IP that leaves the snapshot and returns is unknown again, so the node asks the panel and a newer
-device's precedence takes effect there too. A user can have eight requests under way on a
+more connections on that node without asking again while it has one open, the
+combined count has not grown, and the panel lists no IP that was unknown when
+the request started, except the node's own IPs and a confirmed companion that
+has not left the snapshot. An IP that leaves the snapshot and returns is unknown
+again, so the node asks the panel and a newer device's precedence takes effect
+there too. A user can have eight requests under way on a
 node, and one more for each device of the limit. Further connections are refused at once,
 without a ban. A request that was not approved keeps its place for a second, and
 connections that ask the same get its answer for that time unless the node learns of
