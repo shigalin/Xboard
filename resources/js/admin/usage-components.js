@@ -80,13 +80,14 @@ function XboardUsageContent({ data, metric, loading, error, retry }) {
 function XboardDeviceBan({ until }) {
   const { t } = jy('user');
   const [ended, setEnded] = H.useState(0);
-  const remaining = until ? until * 1000 - Date.now() : 0;
+  const valid = typeof until === 'number' && Number.isFinite(until);
+  const remaining = valid ? until * 1000 - Date.now() : 0;
   H.useEffect(() => {
-    if (remaining <= 0) return undefined;
+    if (!(remaining > 0)) return undefined;
     const timer = setTimeout(() => setEnded(until), remaining);
     return () => clearTimeout(timer);
   }, [until]);
-  if (remaining <= 0 || ended === until) return null;
+  if (!(remaining > 0) || ended === until) return null;
   const end = new Date(until * 1000);
   const sameDay = end.toDateString() === new Date().toDateString();
   return H.createElement(nKt, {
@@ -108,6 +109,11 @@ function XboardDeviceBanMinutes({ field, t }) {
     h(Xy, null, label('description')),
     h(Qy)
   );
+}
+
+function XboardUserDevicesCell({ row }) {
+  const { t } = jy('user');
+  return H.createElement(XboardUserDevices, { user: row.original, t });
 }
 
 function XboardUserDevices({ user, t }) {
@@ -309,7 +315,7 @@ function XboardNodeVersionCell({ row }) {
   const label = /^[0-9a-f]{40}$/.test(version) ? version.slice(0, 7) : version;
   return H.createElement('span', {
     className: 'inline-block truncate align-middle font-mono text-xs',
-    style: { maxWidth: '180px' },
+    style: { maxWidth: 'min(180px, 100%)' },
     title: version,
   }, label);
 }

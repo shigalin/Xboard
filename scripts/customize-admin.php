@@ -76,7 +76,7 @@ try {
         throw new RuntimeException('User device cell not found.');
     }
     $bundle = substr($bundle, 0, $devicesStart)
-        . 'cell:({row:e})=>Q.jsx(XboardUserDevices,{user:e.original,t:r})' . substr($bundle, $devicesEnd + 1);
+        . 'cell:XboardUserDevicesCell' . substr($bundle, $devicesEnd + 1);
 
     $trafficStart = strpos($bundle, 'cell:({row:e})=>{const t=RS(e.original?.total_used),');
     $trafficEnd = $trafficStart === false ? false : strpos($bundle, '},{accessorKey:"transfer_enable"', $trafficStart);
