@@ -86,7 +86,8 @@ class NodeEventHandlers
         $node = Server::find($nodeId);
         if (!$node) return;
 
-        $users = ServerService::getAvailableUsers($node);
+        $users = ServerService::getAvailableUsers($node)
+            ->where('device_limit', '>', 0);
         $userIds = $users->pluck('id')->toArray();
 
         $count = self::sendDeviceSnapshot($nodeId, $userIds);
@@ -103,7 +104,8 @@ class NodeEventHandlers
         $node = Server::find($nodeId);
         if (!$node) return;
 
-        $users = ServerService::getAvailableUsers($node);
+        $users = ServerService::getAvailableUsers($node)
+            ->where('device_limit', '>', 0);
         $userIds = $users->pluck('id')->toArray();
         $count = self::sendDeviceSnapshot($nodeId, $userIds);
         if ($count !== null) {

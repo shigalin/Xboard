@@ -2376,6 +2376,38 @@ class DeviceBanTest extends TestCase
         $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id));
     }
 
+    public function test_websocket_device_snapshot_omits_unlimited_users(): void
+    {
+        $limited = $this->makeUser('ws-limited@example.com');
+        $unlimited = $this->makeUser('ws-unlimited@example.com');
+        $unlimited->update(['device_limit' => null]);
+        $node = $this->makeServer(1);
+        $now = time();
+        Redis::hMset("user_devices:{$limited->id}", ["{$node->id}:192.0.2.1" => $now]);
+        Redis::hMset("user_devices:{$unlimited->id}", ["{$node->id}:198.51.100.1" => $now]);
+
+        [$socket, $peer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        stream_set_blocking($peer, false);
+        $connection = new TcpConnection(new Select(), $socket);
+        $connection->deviceSourcesV1 = true;
+        NodeRegistry::add($node->id, $connection);
+        try {
+            NodeEventHandlers::handleDeviceRequest($connection, $node->id);
+            $requested = json_decode(stream_get_contents($peer), true, flags: JSON_THROW_ON_ERROR)['data'];
+            NodeEventHandlers::pushDeviceStateToNode($node->id);
+            $pushed = json_decode(stream_get_contents($peer), true, flags: JSON_THROW_ON_ERROR)['data'];
+        } finally {
+            NodeRegistry::remove($node->id, $connection);
+            $connection->destroy();
+            fclose($peer);
+        }
+
+        foreach ([$requested, $pushed] as $snapshot) {
+            $this->assertSame([$limited->id => ['192.0.2.1']], $snapshot['users']);
+            $this->assertSame([$limited->id => ['192.0.2.1']], $snapshot['local_only']);
+        }
+    }
+
     public function test_handoff_newcomers_pair_is_one_device_when_the_legacy_node_is_asked(): void
     {
         foreach (['203.0.113.2', '2001:db8::c'] as $used) {
