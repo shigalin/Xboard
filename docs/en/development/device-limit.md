@@ -322,7 +322,8 @@ all workers, queued batches can still miss the evidence deadline.
 
 A sample belongs to the check during which it was certainly taken, or to none; the first
 check is at 65 seconds. An answer about a check that ended more than 45 seconds ago is too
-late, and the panel keeps a check until the one after it can no longer be answered.
+late. A mixed proof uses four consecutive checks. The panel keeps its first check until
+the check after the fourth can no longer deliver uplink belonging to the fourth.
 Samples are ranked by their observation time when a check reaches its sample cap.
 Everything starts over
 when the panel sees another device limit or a second address joins the newcomer's: the
@@ -427,8 +428,16 @@ change behind one is banned like sharing.
 For these IPs client data counts instead. Data belongs to one check by its own time: sent
 after the check before it ended and before it ends itself, for the first check more than
 35 seconds after the request. Data whose time is too uncertain to tell belongs to none.
-The panel bans when two checks in a row each show that enough reported IPs to exceed the
-limit sent client data or, from 95 seconds on, are connected. Devices that are never
+Uplink alone must exceed the limit in two consecutive checks. When the proof needs
+both uplink and connected clients, the same uplink IPs must send data and the same
+connected IPs must be observed on their respective nodes in four consecutive checks.
+This allows the old network to remain available for 30 seconds and its last ACK to
+count for another 45 seconds. Even the latest sample of the first check and the
+earliest of the fourth are 85 seconds apart. With data from the first check at
+65 seconds, the fourth is at 155 seconds. Missing a required observation delays
+confirmation. Each node contributes only sets of IPs seen together in one sample
+in each round. At every intersection step the largest 16 different sets are kept,
+so additional alternatives can be missed. Devices that are never
 active in the same check are not banned. Nor is sharing found over a node whose requests
 take so long, about two seconds, that its samples miss the checks. An unanswered check leaves the authorized IP connected. If the old node
 stops reporting, its IP ages out 300 seconds after the last observation.

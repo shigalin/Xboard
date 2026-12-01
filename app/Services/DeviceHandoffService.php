@@ -33,8 +33,12 @@ class DeviceHandoffService
     private const EVIDENCE_MS = 5000;
     private const TIMER_SLACK_MS = 500;
     // An answer about a check that ended longer ago than this is too late. What
-    // arrived is kept until the next check can no longer be answered.
+    // arrived is kept until the last check that can use it can no longer be answered.
     private const LATE_MS = 45000;
+    // A phone can retain its old network for 30s. The node reports a client
+    // as live for 45s after its last ACK (limiter.PeerStale). Four 30s checks
+    // put even the closest first and last samples 85s apart (90s minus 5s).
+    private const MIXED_CHECKS = 4;
     // Earlier checks, which only clear IPs that are gone.
     private const EARLY_CHECKS_MS = [7000, 17000];
     // An extra slot without uplink, whose client is not known to be connected,
@@ -449,7 +453,7 @@ class DeviceHandoffService
             }
             $state['settled'] = array_filter($state['settled'] ?? [], $recent);
 
-            $confirmed = self::confirmed($state, $sources, $limit);
+            $confirmed = self::confirmed($state, $sources, $limit, $now);
             if ($confirmed !== []) {
                 $bans->banConfirmedDevices($userId, $state['notify'], $limit, $confirmed);
                 $this->forget($userId, $state);
@@ -507,7 +511,7 @@ class DeviceHandoffService
         if (self::count($legacy) !== 1 || self::count($sources) <= $limit || self::count($others) > $limit) {
             return $disconnects;
         }
-        $inUse = self::withSlot(self::inUse($state, $others, $now), $state['candidate'], $others);
+        $inUse = self::withSlot(self::inUse($state, $others, $now), self::reportedSlot($state['candidate'], $others));
         if (DeviceStateService::countDevices(array_merge($inUse, ...array_values($legacy))) <= $limit) {
             return $disconnects;
         }
@@ -632,7 +636,7 @@ class DeviceHandoffService
         $legacy = $sources[$node->id] ?? [];
         if ($previous >= $now - $interval && $legacy !== []) {
             $proven = self::inUse($state, array_diff_key($sources, [$node->id => true]), $now);
-            $proven = self::withSlot($proven, $state['candidate'], $sources);
+            $proven = self::withSlot($proven, self::reportedSlot($state['candidate'], $sources));
             // The uplink could come from any of the node's IPs, so every one of
             // them must exceed the limit together with the proven IPs.
             $counts = array_map(static fn ($ip) => DeviceStateService::countDevices([...$proven, $ip]), $legacy);
@@ -723,9 +727,10 @@ class DeviceHandoffService
     private static function record(array $state, int $nodeId, int $at, int $until, array $live, array $uplink, int $now): array
     {
         $start = $state['started_at'];
+        // The check AFTER the fourth one can still carry its last uplink.
         $state['checks'] = array_filter(
             $state['checks'] ?? [],
-            static fn (int $check) => $start + self::checkTime($check)[1] >= $now - self::LATE_MS - self::WINDOW_MS,
+            static fn (int $check) => $start + self::checkTime($check)[1] >= $now - self::LATE_MS - self::MIXED_CHECKS * self::WINDOW_MS,
             ARRAY_FILTER_USE_KEY
         );
         $check = (int) floor(($at - $start - self::checkTime(0)[0]) / self::WINDOW_MS);
@@ -792,16 +797,21 @@ class DeviceHandoffService
      *
      * @return list<string>
      */
-    private static function confirmed(array $state, array $sources, int $limit): array
+    private static function confirmed(array $state, array $sources, int $limit, int $now): array
     {
-        $before = [];
+        $uplinks = [];
+        $lastUplinkExcess = null;
+        // The longer history can corroborate a mixed proof. Standalone checks
+        // keep their original horizon, including uplink from the next check.
+        $oldestEnd = $now - $state['started_at'] - self::LATE_MS - self::WINDOW_MS;
         ksort($state['checks']);
         foreach ($state['checks'] as $check => $evidence) {
             // A client that is still connected this long after the change is a
             // device of its own, in the first check that begins after it.
-            $live = self::checkTime($check)[0] + self::TIMER_SLACK_MS >= self::CONNECTED_MS ? $evidence['live'] ?? [] : [];
+            [$begin, $end] = self::checkTime($check);
+            $live = $end >= $oldestEnd && $begin + self::TIMER_SLACK_MS >= self::CONNECTED_MS ? $evidence['live'] ?? [] : [];
             $connected = self::exceeding([], $live, $state, $sources, $limit, timed: true);
-            if ($connected === [] && $live !== []) {
+            if ($connected === [] && $live !== [] && $end - self::WINDOW_MS >= $oldestEnd) {
                 // A single staggered round can describe a network change. Use
                 // it only for addresses also live on the same nodes in the
                 // preceding round, which can already be the 65-second check.
@@ -823,12 +833,131 @@ class DeviceHandoffService
             foreach ($evidence['uplink'] ?? [] as $nodeId => $ips) {
                 array_push($uplink, ...array_intersect(array_map('strval', array_keys($ips)), $sources[$nodeId] ?? []));
             }
-            $before[$check] = $uplink === [] ? [] : self::exceeding($uplink, $live, $state, $sources, $limit, timed: true);
-            if ($before[$check] !== [] && ($before[$check - 1] ?? []) !== []) {
-                return $before[$check];
+            $uplinks[$check] = array_values(array_unique($uplink));
+            if ($end < $oldestEnd) {
+                continue;
+            }
+            $traffic = self::exceeding($uplinks[$check], [], $state, $sources, $limit);
+            if ($traffic !== []) {
+                if ($lastUplinkExcess === $check - 1) {
+                    return $traffic;
+                }
+                $lastUplinkExcess = $check;
+            }
+
+            // In adjacent checks two live readings can come from the very
+            // same ACK. Require the same uplink IPs and the same connected
+            // clients on their nodes throughout the longer mixed proof.
+            $first = $check - self::MIXED_CHECKS + 1;
+            $common = $uplinks[$check];
+            for ($i = $check - 1; $i >= $first && $common !== []; $i--) {
+                $common = array_intersect($common, $uplinks[$i] ?? []);
+            }
+            if ($common !== []) {
+                $rounds = [];
+                for ($i = $first; $i <= $check; $i++) {
+                    $rounds[] = $state['checks'][$i]['live'] ?? [];
+                }
+                $mixed = self::mixedExcess($common, self::persistentLive($rounds), $state, $sources, $limit);
+                if ($mixed !== []) {
+                    return $mixed;
+                }
             }
         }
         return [];
+    }
+
+    /** A mixed proof needs both kinds of evidence in the family exceeding the limit. */
+    private static function mixedExcess(array $uplink, array $live, array $state, array $sources, int $limit): array
+    {
+        if ($live === []) {
+            return [];
+        }
+        // Either address of the reserved pair stands for both. Expand it
+        // before splitting by family, including when its IPs are on different nodes.
+        $slot = self::reportedSlot($state['candidate'], $sources);
+        $traffic = DeviceStateService::ipsByFamily(self::withSlot($uplink, $slot));
+        $choices = $eligible = [];
+        foreach ($live as $node => $samples) {
+            $held = $sources[$node] ?? [];
+            $eligible[$node] = self::withSlot($held, $slot);
+            foreach ($samples as $sample) {
+                $seen = self::withSlot(array_intersect($sample, $held), $slot);
+                foreach (DeviceStateService::ipsByFamily($seen) as $family => $ips) {
+                    if ($ips !== [] && $traffic[$family] !== []) {
+                        $choices[$family][$node][] = $ips;
+                    }
+                }
+            }
+        }
+        ksort($choices);
+        foreach ($choices as $family => $samples) {
+            // If uplink already supplies enough addresses, a live IP of
+            // the same family can occupy one place in the mixed proof.
+            if (DeviceStateService::countDevices($traffic[$family]) > $limit) {
+                ksort($samples);
+                $nodeSamples = reset($samples);
+                $proof = array_values(array_unique([...$traffic[$family], ...$nodeSamples[0]]));
+                sort($proof);
+                return $proof;
+            }
+            $proof = self::exceeding($traffic[$family], $samples, ['candidate' => null], $eligible, $limit);
+            if ($proof !== []) {
+                return $proof;
+            }
+        }
+        return [];
+    }
+
+    /**
+     * Each option contains IPs seen together in one sample on this node in
+     * every round. Observations from different samples remain alternatives.
+     */
+    private static function persistentLive(array $rounds): array
+    {
+        $stable = [];
+        foreach ($rounds[0] as $node => $first) {
+            // One byte per address keeps the 16 x 16 intersections compact,
+            // even at 4,096 IPs per sample. Only first-round IPs can survive.
+            $ips = self::ips(array_column($first, 'ips'));
+            sort($ips, SORT_STRING);
+            $index = array_flip($ips);
+            $empty = str_repeat("\0", count($ips));
+            $sets = [];
+            foreach ($rounds as $roundIndex => $round) {
+                $next = [];
+                foreach ($round[$node] ?? [] as $sample) {
+                    $mask = $empty;
+                    foreach ($sample['ips'] as $ip) {
+                        if (isset($index[$ip])) {
+                            $mask[$index[$ip]] = "\1";
+                        }
+                    }
+                    if ($roundIndex === 0) {
+                        $next[$mask] = count($sample['ips']);
+                        continue;
+                    }
+                    foreach ($sets as $set) {
+                        $common = $set & $mask;
+                        if ($common !== $empty) {
+                            $next[$common] = substr_count($common, "\1");
+                        }
+                    }
+                }
+                if ($next === []) {
+                    continue 2;
+                }
+                // Prefer larger sets. On ties a 1 at an earlier (sorted) IP
+                // wins. The same samples always give the same bounded result.
+                krsort($next, SORT_STRING);
+                arsort($next, SORT_NUMERIC);
+                $sets = array_slice(array_keys($next), 0, self::SAMPLES_MAX);
+            }
+            foreach ($sets as $set) {
+                $stable[$node][] = array_values(array_filter($ips, static fn ($i) => $set[$i] === "\1", ARRAY_FILTER_USE_KEY));
+            }
+        }
+        return $stable;
     }
 
     /**
@@ -842,8 +971,9 @@ class DeviceHandoffService
      */
     private static function exceeding(array $ips, array $live, array $state, array $sources, int $limit, bool $timed = false): array
     {
-        $union = static function (array $one, array $other) use ($state, $sources): array {
-            $union = self::withSlot(array_values(array_unique([...$one, ...$other])), $state['candidate'], $sources);
+        $slot = self::reportedSlot($state['candidate'], $sources);
+        $union = static function (array $one, array $other) use ($slot): array {
+            $union = self::withSlot(array_values(array_unique([...$one, ...$other])), $slot);
             sort($union);
             return $union;
         };
@@ -913,10 +1043,14 @@ class DeviceHandoffService
         return max($candidate['allow_at'], $state['since'] ?? 0, ...$used) <= $now - self::IDLE_MS;
     }
 
-    /** One of the candidate's addresses in use means its device is, which holds both. */
-    private static function withSlot(array $proven, ?array $candidate, array $sources): array
+    private static function reportedSlot(?array $candidate, array $sources): array
     {
-        $slot = $candidate ? array_intersect(self::slot($candidate), array_merge([], ...array_values($sources))) : [];
+        return $candidate ? array_intersect(self::slot($candidate), array_merge([], ...array_values($sources))) : [];
+    }
+
+    /** One of the candidate's addresses in use means its device is, which holds both. */
+    private static function withSlot(array $proven, array $slot): array
+    {
         return array_intersect($slot, $proven) === [] ? $proven : array_values(array_unique([...$proven, ...$slot]));
     }
 

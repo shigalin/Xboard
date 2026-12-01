@@ -1572,7 +1572,7 @@ class DeviceBanTest extends TestCase
     public function test_handoff_connected_client_and_uplink_elsewhere_are_two_devices(): void
     {
         // One node cannot tell whether its client is connected.
-        foreach ([[[65, 95], false], [[95], false], [[95, 125], true], [[95, 110], false]] as $index => [$checks, $banned]) {
+        foreach ([[[65, 95], false], [[95, 125], false], [[65, 95, 125, 155], true], [[65, 95, 155, 185], false]] as $index => [$checks, $banned]) {
             [$user, $a, $b] = $this->startHandoff("mixed-{$index}");
             foreach ($checks as $at) {
                 $this->checkHandoff($user, $at, [[$a, ['192.0.2.1'], [], ['192.0.2.1']], [$b, ['198.51.100.2'], ['198.51.100.2']]]);
@@ -1812,7 +1812,6 @@ class DeviceBanTest extends TestCase
                         if ($exceeds($chosen)) {
                             return true;
                         }
-                        $hit[$check] = $hit[$check] || $exceeds([...$chosen, ...$uplink]);
                     }
                 }
             }
@@ -2316,27 +2315,64 @@ class DeviceBanTest extends TestCase
         $this->assertNotNull(app(DeviceBanService::class)->activeDeadline($user->id));
     }
 
-    public function test_handoff_evidence_is_kept_until_the_next_check_can_no_longer_be_answered(): void
+    public function test_handoff_keeps_mixed_evidence_until_the_last_uplink_can_no_longer_arrive(): void
     {
         [$user, $a, $b] = $this->startHandoff('kept');
         $checks = fn () => array_keys($this->handoffState($user)['checks']);
         $live = [[$a, ['192.0.2.1'], ['192.0.2.1'], ['192.0.2.1']]];
-        foreach ([64.4, 65, 70, 95, 125, 144.5] as $at) {
+        foreach ([64.4, 65, 70, 95, 125, 155, 185, 215, 234.5] as $at) {
             $this->checkHandoff($user, $at, $live);
         }
-        // The first check ended after 69.5 seconds, and the one after it can be answered for 45 more.
-        $this->assertSame([0, 1, 2], $checks());
-        $this->checkHandoff($user, 144.501, $live);
-        $this->assertSame([1, 2], $checks());
+        // Round 4 can carry uplink from round 3. It ends at 189.5s and can arrive 45s later.
+        $this->assertSame([0, 1, 2, 3, 4, 5], $checks());
+        $this->checkHandoff($user, 234.501, $live);
+        $this->assertSame([1, 2, 3, 4, 5], $checks());
         // The same again adds nothing, however often a node answers.
         for ($i = 0; $i < 20; $i++) {
-            $this->checkHandoff($user, 155, $live);
+            $this->checkHandoff($user, 245, $live);
         }
-        $this->assertSame([['192.0.2.1']], array_column($this->handoffState($user)['checks'][3]['live'][$a->id], 'ips'));
+        $this->assertSame([['192.0.2.1']], array_column($this->handoffState($user)['checks'][6]['live'][$a->id], 'ips'));
         foreach ([['2001:db8::1', '192.0.2.1'], ['192.0.2.1', '2001:db8::1'], []] as $ips) {
-            $this->checkHandoff($user, 158, [[$a, ['192.0.2.1'], [], $ips]]);
+            $this->checkHandoff($user, 248, [[$a, ['192.0.2.1'], [], $ips]]);
         }
-        $this->assertSame([['192.0.2.1'], ['192.0.2.1', '2001:db8::1']], array_column($this->handoffState($user)['checks'][3]['live'][$a->id], 'ips'));
+        $this->assertSame([['192.0.2.1'], ['192.0.2.1', '2001:db8::1']], array_column($this->handoffState($user)['checks'][6]['live'][$a->id], 'ips'));
+    }
+
+    public function test_retained_mixed_history_does_not_extend_standalone_proofs(): void
+    {
+        $confirmed = new \ReflectionMethod(\App\Services\DeviceHandoffService::class, 'confirmed');
+        $sources = [1 => ['192.0.2.1'], 2 => ['192.0.2.2']];
+        $state = ['started_at' => 0, 'candidate' => null, 'checks' => []];
+        foreach (range(0, 3) as $check) {
+            $state['checks'][$check]['uplink'] = [1 => ['192.0.2.1' => true], 2 => ['192.0.2.2' => true]];
+        }
+        // The four old rounds are still available to a newly completed mixed
+        // proof. Only one round is current for standalone uplink after 204.5s.
+        $this->assertNotEmpty($confirmed->invoke(null, $state, $sources, 1, 204500));
+        $this->assertSame([], $confirmed->invoke(null, $state, $sources, 1, 204501));
+        foreach ($state['checks'] as $check => &$evidence) {
+            $evidence['uplink'] = [3 => ['2001:db8::3' => true]];
+            foreach ($sources as $node => $ips) {
+                $time = 65000 + $check * 30000 + $node * 500;
+                $evidence['live'][$node] = [['ips' => $ips, 'at' => $time, 'until' => $time]];
+            }
+        }
+        unset($evidence);
+        $sources[3] = ['2001:db8::3'];
+        // Only IPv4 exceeds the limit. Unrelated IPv6 traffic cannot extend
+        // the horizon of standalone IPv4 live evidence.
+        $this->assertNotEmpty($confirmed->invoke(null, $state, $sources, 1, 204500));
+        $this->assertSame([], $confirmed->invoke(null, $state, $sources, 1, 204501));
+
+        // The same IPv6 traffic does corroborate the mixed proof if its
+        // explicitly paired IPv4 is the other live client's competitor.
+        $state['candidate'] = ['ip' => '2001:db8::3', 'also' => '192.0.2.1'];
+        $this->assertNotEmpty($confirmed->invoke(null, $state, $sources, 1, 204501));
+        foreach ($state['checks'] as &$evidence) {
+            $evidence['uplink'] += [1 => ['192.0.2.1' => true], 2 => ['192.0.2.2' => true]];
+        }
+        unset($evidence);
+        $this->assertNotEmpty($confirmed->invoke(null, $state, $sources, 1, 204501));
     }
 
     public function test_handoff_uplink_belongs_to_one_check_by_its_own_time(): void
@@ -2374,6 +2410,64 @@ class DeviceBanTest extends TestCase
         $this->answerHandoff($a, $user, $this->handoffState($user)['id'], 900, ['192.0.2.1'], [], ['192.0.2.1']);
         $this->checkHandoff($user, 95, [[$b, ['198.51.100.2'], [], ['198.51.100.2']]]);
         $this->assertNull(app(DeviceBanService::class)->activeDeadline($user->id));
+    }
+
+    public function test_mixed_tcp_and_uplink_evidence_distinguishes_a_return_from_continuous_sharing(): void
+    {
+        foreach ([
+            ['192.0.2.1', '198.51.100.2', '203.0.113.3'],
+            ['2001:db8:1::1', '2001:db8:2::2', '2001:db8:3::3'],
+        ] as $ips) {
+            [$fixed, $tcp, $ws] = $ips;
+            foreach (['return at 60s', 'return at 90s', 'sharing', 'late sharing', 'last uplink carried forward'] as $case) {
+                $this->travelBack();
+                $user = $this->makeUser('mixed-' . crc32($tcp . $case) . '@example.com');
+                $user->update(['device_limit' => 2]);
+                [$a, $b, $c] = [$this->makeServer(1), $this->makeServer(1), $this->makeServer(1)];
+                $this->freezeTime();
+                $this->enableHandoff($a, $b, $c);
+                $this->reportHandoffIPs($a, $user, [$fixed], 1);
+                $moves = str_starts_with($case, 'return');
+                $origin = $moves ? $c : $b;
+                $arrival = $moves ? $b : $c;
+                $newIP = $moves ? $tcp : $ws;
+                $this->reportHandoffIPs($origin, $user, [$moves ? $ws : $tcp], 1);
+                $this->admitHandoff($arrival, $user, $newIP)->assertJsonPath('decision', 'wait');
+                $this->travel(2)->seconds();
+                $this->admitHandoff($arrival, $user, $newIP)->assertJsonPath('decision', 'allow');
+                $this->reportHandoffIPs($arrival, $user, [$newIP], 1);
+                $id = $this->handoffState($user)['id'];
+                $returnAt = $case === 'return at 60s' ? 60 : 90;
+                $delay = $case === 'late sharing' ? 25 : 0;
+                foreach ([65, 95, 125, 155] as $round) {
+                    if ($moves && $round === $returnAt + 5) {
+                        $this->travelHandoff($user, $returnAt);
+                        $this->admitHandoff($c, $user, $ws, [$ws])->assertJsonPath('decision', 'allow');
+                        $this->assertSame($id, $this->handoffState($user)['id']);
+                    }
+                    // Last ACK at 89s, either just before returning or during
+                    // the 30s overlap. The same ACK is live at 96s and 126s.
+                    foreach ([
+                        [$a, $fixed, [], [$fixed]],
+                        [$b, $tcp, [], !$moves || $round + 1 - 89 <= 45 ? [$tcp] : []],
+                        [$c, $ws, !$moves || $round >= $returnAt ? [$ws] : [], []],
+                    ] as $offset => [$node, $ip, $active, $live]) {
+                        $at = $round + $offset;
+                        $late = $delay;
+                        if ($case === 'last uplink carried forward' && $round === 155 && $node === $c) {
+                            // Round 4 carries the uplink from round 3, at the last
+                            // millisecond its sample can be accepted.
+                            $at += 30;
+                            $active = [$ip => 30000];
+                            $late = 47.5;
+                        }
+                        $this->travelHandoff($user, $at + $late);
+                        $this->answerHandoff($node, $user, $id, ++$this->checkSequence, [$ip], $active, $live, $late);
+                    }
+                    $this->assertSame(!$moves && $round === 155, app(DeviceBanService::class)->activeDeadline($user->id) !== null, $case);
+                }
+            }
+        }
     }
 
     public function test_websocket_device_snapshot_omits_unlimited_users(): void

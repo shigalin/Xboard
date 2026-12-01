@@ -874,6 +874,17 @@ LUA;
         return max(count($v4), count($v6));
     }
 
+    /** Input IPs grouped by the same IPv4/IPv6 classification as countDevices(). */
+    public static function ipsByFamily(array $ips): array
+    {
+        $families = [[], []];
+        foreach ($ips as $ip) {
+            $packed = self::packedIP($ip);
+            $families[(int) ($packed !== false && strlen($packed) === 16)][] = $ip;
+        }
+        return $families;
+    }
+
     private static function packedIP(string $ip): string|false
     {
         $bin = filter_var($ip, FILTER_VALIDATE_IP) !== false ? inet_pton($ip) : false;
