@@ -79,14 +79,14 @@ class DeviceHandoffService
      * on any of its handoff nodes: an IP and, because an IPv4 and an IPv6
      * address count as one device, one address of the other family.
      */
-    public function admit(Server $node, int $userId, string $ip, array $local): array
+    public function admit(Server $node, int $userId, string $ip, array $local, bool $ordered = false): array
     {
         $ip = DeviceStateService::normalizeIP($ip);
         $local = array_values(array_unique(array_map(DeviceStateService::normalizeIP(...), $local)));
         $open = in_array($ip, $local, true);
         $local = array_values(array_unique([...$local, $ip]));
 
-        return $this->locked($userId, function () use ($node, $userId, $ip, $local, $open) {
+        $check = function () use ($node, $userId, $ip, $local, $open) {
             $user = ServerService::getAvailableUsers($node, [$userId])->first();
             if (!$user) {
                 return ['decision' => 'deny'];
@@ -190,7 +190,17 @@ class DeviceHandoffService
                     : ['decision' => 'allow', 'companion_ip' => $ip === $other ? $state['candidate']['ip'] : $other];
             }
             return ['decision' => 'wait', 'remaining_ms' => $state['candidate']['allow_at'] - $now];
-        }) ?: ['decision' => 'wait', 'remaining_ms' => 100];
+        };
+
+        return $this->locked($userId, function () use ($check, $ordered) {
+            $decision = $check();
+            if ($ordered) {
+                // A retry can overtake the first request. Order these
+                // decisions while still holding the same account lock.
+                $decision['order'] = Redis::incr('device:handoff:admission_order');
+            }
+            return $decision;
+        }) ?: ['decision' => 'wait', 'remaining_ms' => 100, 'busy' => true];
     }
 
     /** Persist a reported user's current limit even if its IPs fit. */

@@ -259,6 +259,12 @@ remote address or a higher count requires a fresh answer. This still applies
 if REST has answered the handoff while WebSocket is disconnected. Ordinary
 connections admitted without a panel request use only local limits then.
 
+Near the end of the two-second wait, the node can send one overlapping request
+when both answers are expected within the deadline. The panel orders the
+decisions under the account lock. If both requests started, the node uses the
+newer decision, or asks alone again if a reply failed in transit. The node stops
+waiting after three seconds. A timeout refuses only the incoming connection.
+
 A node sends one request for connections that ask the same question (user, IP and
 the node's other local IPs) and gives them all the answer. A connection that
 closes does not cancel the request for the others. Once approved, a connection still

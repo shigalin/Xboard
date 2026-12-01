@@ -511,6 +511,33 @@ class DeviceBanTest extends TestCase
             ->assertOk()->assertJsonPath('checks', []);
     }
 
+    public function test_handoff_orders_only_admissions_that_it_checked(): void
+    {
+        $user = $this->makeUser();
+        [$earlier, $incoming] = [$this->makeServer(1), $this->makeServer(1)];
+        $this->enableHandoff($earlier, $incoming);
+        $this->reportHandoffIPs($earlier, $user, ['192.0.2.1'], 1);
+        $this->freezeTime();
+        $ask = fn (bool $ordered) => $this->postJson('/api/v2/server/device-handoff', $this->auth($incoming) + [
+            'user_id' => $user->id, 'ip' => '198.51.100.2', 'local_ips' => [], 'ordered' => $ordered,
+        ])->assertOk();
+        $ask(false)->assertJsonMissingPath('order');
+        $first = $ask(true)->assertJsonPath('decision', 'wait')->json('order');
+        $this->assertIsInt($first);
+
+        $lock = Cache::store('redis')->lock("device:handoff:lock:{$user->id}", 10);
+        $this->assertTrue($lock->get());
+        try {
+            $ask(true)->assertJsonPath('decision', 'wait')->assertJsonPath('busy', true)->assertJsonMissingPath('order');
+        } finally {
+            $lock->release();
+        }
+
+        $this->travel(2)->seconds();
+        $second = $ask(true)->assertJsonPath('decision', 'allow')->json('order');
+        $this->assertGreaterThan($first, $second);
+    }
+
     public function test_handoff_clears_old_ip_without_accepting_a_late_report(): void
     {
         $user = $this->makeUser();

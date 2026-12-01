@@ -48,8 +48,9 @@ class ServerController extends Controller
             'ip' => 'required|ip',
             'local_ips' => 'present|array|max:' . self::MAX_IPS,
             'local_ips.*' => 'required|ip',
+            'ordered' => 'sometimes|boolean',
         ]);
-        return response()->json($handoff->admit($node, $data['user_id'], $data['ip'], $data['local_ips']));
+        return response()->json($handoff->admit($node, $data['user_id'], $data['ip'], $data['local_ips'], (bool) ($data['ordered'] ?? false)));
     }
 
     /**
