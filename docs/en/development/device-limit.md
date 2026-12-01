@@ -262,7 +262,9 @@ connections admitted without a panel request use only local limits then.
 Near the end of the two-second wait, the node can send one overlapping request
 when both answers are expected within the deadline. The panel orders the
 decisions under the account lock. If both requests started, the node uses the
-newer decision, or asks alone again if a reply failed in transit. The node stops
+newer decision. A lock-busy reply's retry delay applies unless that round supplied
+a newer evaluated decision. If one terminal reply was lost the node asks alone
+again. If both requests fail the admission returns an error. The node stops
 waiting after three seconds. A timeout refuses only the incoming connection.
 
 A node sends one request for connections that ask the same question (user, IP and
@@ -275,7 +277,10 @@ combined count has not grown, and the panel lists no IP that was unknown when
 the request started, except the node's own IPs and a confirmed companion that
 has not left the snapshot. An IP that leaves the snapshot and returns is unknown
 again, so the node asks the panel and a newer device's precedence takes effect
-there too. A user can have eight requests under way on a
+there too. Once a remote departure record for the account has been discarded,
+a cached approval older than that record may need one more check if a new local
+IP is then reported remotely. This also applies if the discarded record was
+for a different IP on the account. A user can have eight requests under way on a
 node, and one more for each device of the limit. Further connections are refused at once,
 without a ban. A request that was not approved keeps its place for a second, and
 connections that ask the same get its answer for that time unless the node learns of
