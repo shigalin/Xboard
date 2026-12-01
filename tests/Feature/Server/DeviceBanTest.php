@@ -328,7 +328,7 @@ class DeviceBanTest extends TestCase
         };
         $this->assertSame([300000, 300000], [$delivered('GET'), $delivered('POST')]);
         foreach ([
-            [1, 1], ['10', 10], [1440, 1440], [0, 5], [1441, 5], [-1, 5], ['', 5], [null, 5], ['x', 5], ['5.5', 5], [[], 5], [['10'], 5], [['a' => 10], 5], ['true', 5], ['false', 5], ['null', 5], ['5.0', 5],
+            [1, 1], ['10', 10], [1440, 1440], [0, 5], [1441, 5], [-1, 5], ['', 5], [null, 5], ['x', 5], ['5.5', 5], [[], 5], [['10'], 5], [['a' => 10], 5], ['true', 5], ['false', 5], ['null', 5], ['10.0', 5],
         ] as [$stored, $minutes]) {
             admin_setting(['device_ban_minutes' => $stored]);
             $this->assertSame([$minutes * 60000, $minutes * 60000], [$delivered('GET'), $delivered('POST')], json_encode($stored));

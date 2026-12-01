@@ -40,8 +40,11 @@ class DeviceBanService
     public static function durationMinutes(): int
     {
         $stored = admin_setting('device_ban_minutes', self::DEFAULT_MINUTES);
+        if (is_bool($stored) || is_float($stored)) {
+            return self::DEFAULT_MINUTES;
+        }
         $minutes = filter_var($stored, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => self::MAX_MINUTES]]);
-        return $minutes === false || is_bool($stored) ? self::DEFAULT_MINUTES : $minutes;
+        return $minutes === false ? self::DEFAULT_MINUTES : $minutes;
     }
 
     public static function durationMs(): int
