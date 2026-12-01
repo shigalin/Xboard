@@ -2408,6 +2408,20 @@ class DeviceBanTest extends TestCase
         }
     }
 
+    public function test_device_probe_normalizes_and_deduplicates_ips(): void
+    {
+        $user = $this->makeUser('probe-dedup@example.com');
+        $node = $this->makeServer(1);
+        $state = app(DeviceStateService::class);
+
+        $this->assertTrue($state->applyDeviceProbe($node->id, $user->id, ['192.0.2.1:443', '192.0.2.1'], 10));
+        $this->assertSame(["{$node->id}:192.0.2.1"], Redis::hkeys("user_devices:{$user->id}"));
+        Redis::del('device:db_sync_pending');
+        // A second probe with the same duplicated IP should not report a state change.
+        $this->assertTrue($state->applyDeviceProbe($node->id, $user->id, ['192.0.2.1', '192.0.2.1'], 11));
+        $this->assertFalse((bool) Redis::sismember('device:db_sync_pending', (string) $user->id));
+    }
+
     public function test_handoff_newcomers_pair_is_one_device_when_the_legacy_node_is_asked(): void
     {
         foreach (['203.0.113.2', '2001:db8::c'] as $used) {
@@ -2668,7 +2682,10 @@ class DeviceBanTest extends TestCase
         $ips = fn (int $count) => array_map(fn ($i) => '10.' . intdiv($i, 65536) . '.' . (intdiv($i, 256) % 256) . '.' . ($i % 256), range(0, $count - 1));
         $sequence = 1000;
         foreach ([
-            ['ips' => $ips(4097)], ['ips' => ['x']], ['ips' => null], ['live' => ['x']], ['live' => $ips(4097)], ['active' => ['192.0.2.1']],
+            ['ips' => (object) []], ['ips' => (object) ['192.0.2.1']], ['live' => (object) []],
+            ['active' => (object) []], ['proxy_live' => (object) []],
+            ['ips' => $ips(4097)], ['ips' => ['x']], ['ips' => null], ['ips' => ['a' => '192.0.2.1']],
+            ['live' => ['x']], ['live' => $ips(4097)], ['live' => ['a' => '192.0.2.1']], ['active' => ['192.0.2.1']],
             ['active' => [['ip' => '192.0.2.1']]], ['id' => 'x'], ['id' => ['x']], ['user_id' => 0], ['user_id' => 'x'], ['sequence' => 0], ['sequence' => 'x'],
         ] as $index => $malformed) {
             foreach ([false, true] as $first) {
@@ -2680,10 +2697,15 @@ class DeviceBanTest extends TestCase
                 $this->assertNotSame(now()->getTimestampMs(), $seen($user), "case {$index}");
             }
         }
+        $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + [
+            'user_id' => $user->id, 'ip' => '192.0.2.1', 'local_ips' => (object) [],
+        ])->assertStatus(422);
+        $send($answer($user, ++$sequence, ['ips' => (object) []]))->assertStatus(422);
+        $this->assertSame(['192.0.2.1'], app(DeviceBanService::class)->getAdmissionSources($user->id)[$a->id]);
         // A whole request that makes no sense is still rejected.
         $send($answer($user, ++$sequence, ['ips' => 'x']))->assertStatus(422);
         $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => ['x', null, 1]])->assertStatus(422);
-        foreach ([[], 'x', null, array_fill(0, 129, $answer($other, ++$sequence))] as $answers) {
+        foreach ([[], 'x', null, (object) [$answer($other, ++$sequence)], array_fill(0, 129, $answer($other, ++$sequence))] as $answers) {
             $this->postJson('/api/v2/server/device-handoff', $this->auth($a) + ['sampled_error_ms' => 0, 'sampled_ms' => now()->getTimestampMs(), 'answers' => $answers])->assertStatus(422);
         }
         foreach ([null, -1, 'x', [1]] as $error) {

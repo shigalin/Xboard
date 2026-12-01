@@ -995,6 +995,18 @@ LUA;
      */
     public function applyDeviceProbe(int $nodeId, int $userId, array $ips, int $sequence, int $age = 0): bool
     {
+        $normalized = [];
+        foreach ($ips as $ip) {
+            if (!is_scalar($ip)) {
+                continue;
+            }
+            $ip = self::normalizeIP((string) $ip);
+            if ($ip !== '') {
+                $normalized[] = $ip;
+            }
+        }
+        $ips = array_values(array_unique($normalized));
+
         $prefix = (string) config('database.redis.options.prefix', '');
         $userSequenceKey = self::USER_SEQUENCE_PREFIX . $nodeId . ':';
         $result = Redis::eval(

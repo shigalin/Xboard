@@ -32,13 +32,20 @@ class ServerController extends Controller
             // The node tells the panel's time from now_ms when it answers.
             return response()->json(['checks' => $handoff->checks($node->id), 'now_ms' => now()->getTimestampMs()]);
         }
+        // Laravel decodes both {} and [] to a PHP array. Keep the wire shape
+        // for list validation, while validating the middleware-normalized values.
+        $wire = $request->isJson() ? json_decode($request->getContent()) : null;
+        $list = $request->exists('answers') ? 'answers' : 'local_ips';
+        if (is_object($wire->$list ?? null)) {
+            throw ValidationException::withMessages([$list => __('validation.list', ['attribute' => $list])]);
+        }
         if ($request->exists('answers')) {
             $data = $request->validate([
-                'answers' => 'required|array|max:128',
+                'answers' => 'required|list|max:128',
                 'sampled_ms' => 'required|integer|min:1',
                 'sampled_error_ms' => 'required|integer|min:0',
             ]);
-            if (!$handoff->answers($node, self::validAnswers($data['answers']), (int) $data['sampled_ms'], (int) $data['sampled_error_ms'])) {
+            if (!$handoff->answers($node, self::validAnswers($data['answers'], $wire->answers ?? []), (int) $data['sampled_ms'], (int) $data['sampled_error_ms'])) {
                 return response()->json(['message' => 'Some device checks are busy'], 503);
             }
             return response()->json(['checks' => []]);
@@ -46,7 +53,7 @@ class ServerController extends Controller
         $data = $request->validate([
             'user_id' => 'required|integer|min:1',
             'ip' => 'required|ip',
-            'local_ips' => 'present|array|max:' . self::MAX_IPS,
+            'local_ips' => 'present|list|max:' . self::MAX_IPS,
             'local_ips.*' => 'required|ip',
             'ordered' => 'sometimes|boolean',
         ]);
@@ -57,25 +64,30 @@ class ServerController extends Controller
      * Each answer is about another user, so a malformed one is left out on its
      * own. A request without any valid answer is rejected.
      */
-    private static function validAnswers(array $answers): array
+    private static function validAnswers(array $answers, array $wireAnswers): array
     {
         $valid = [];
         $errors = null;
-        foreach ($answers as $answer) {
+        foreach ($answers as $index => $answer) {
             $validator = Validator::make(is_array($answer) ? $answer : [], [
                 'user_id' => 'required|integer|min:1',
                 'id' => 'required|uuid',
                 'sequence' => 'required|integer|min:1',
-                'ips' => 'present|array|max:' . self::MAX_IPS,
+                'ips' => 'present|list|max:' . self::MAX_IPS,
                 'ips.*' => 'required|ip',
-                'active' => 'present|array|max:' . self::MAX_IPS,
+                'active' => 'present|list|max:' . self::MAX_IPS,
                 'active.*.ip' => 'required|ip',
                 'active.*.idle_ms' => 'required|integer|min:0',
-                'live' => 'present|array|max:' . self::MAX_IPS,
+                'live' => 'present|list|max:' . self::MAX_IPS,
                 'live.*' => 'required|ip',
-                'proxy_live' => 'sometimes|array|max:' . self::MAX_IPS,
+                'proxy_live' => 'sometimes|list|max:' . self::MAX_IPS,
                 'proxy_live.*' => 'required|ip',
             ]);
+            foreach (['ips', 'active', 'live', 'proxy_live'] as $field) {
+                if (is_object($wireAnswers[$index]->$field ?? null)) {
+                    $validator->after(static fn ($v) => $v->errors()->add($field, __('validation.list', ['attribute' => $field])));
+                }
+            }
             if ($validator->fails()) {
                 $errors = $validator;
             } else {

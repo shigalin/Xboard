@@ -432,6 +432,7 @@ class DeviceHandoffService
                 $this->save($userId, $state, $sources, true);
                 return;
             }
+            $live = array_values(array_unique(array_map(DeviceStateService::normalizeIP(...), $live)));
             $state['answered'][$node->id] = max($state['answered'][$node->id] ?? 0, $seen);
             $state = self::record($state, $node->id, $seen, min($now, $seen + $error), $live, $uplink, $now);
             // A connected client is in use, whether or not it sends anything.
