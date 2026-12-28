@@ -166,6 +166,28 @@ try {
         $bundle = replaceAdminFragment($bundle, $before, $after);
     }
 
+    // New Naive nodes terminate TLS by default. Keep saved zeroes for local backends.
+    $bundle = replaceAdminFragment($bundle,
+        'e5t=(e,t)=>py({tls:yy().default(0),',
+        'e5t=(e,t)=>py({tls:yy().default(1),');
+    // The public SNI also applies when the local proxy terminates TLS.
+    // Only the ECH key belongs to the node. Naive requires certificate verification.
+    $naiveStart = strpos($bundle, 't5t=({form:e,t:t})=>');
+    $naiveEnd = strpos($bundle, ',n5t=e=>py({transport:');
+    if ($naiveStart === false || $naiveEnd === false || $naiveEnd <= $naiveStart) {
+        throw new RuntimeException('Naive form not found.');
+    }
+    $naive = substr($bundle, $naiveStart, $naiveEnd - $naiveStart);
+    $naive = replaceAdminFragment($naive, '1==e.watch("tls")&&Q.jsxs(Q.Fragment,', 'Q.jsxs(Q.Fragment,');
+    $naive = replaceAdminFragment($naive, 'Q.jsx(x4t,{form:e,t:t,prefix:"tls_settings.ech"})',
+        '1==e.watch("tls")&&Q.jsx(x4t,{form:e,t:t,prefix:"tls_settings.ech"})');
+    $bundle = substr_replace($bundle, $naive, $naiveStart, $naiveEnd - $naiveStart);
+    $bundle = replaceAdminFragment($bundle,
+        ',Q.jsx($y,{control:e.control,name:"tls_settings.allow_insecure",render:({field:e})=>Q.jsxs(Gy,{children:['
+        . 'Q.jsx(Zy,{className:"text-[12px] font-mono text-foreground/80",children:t("dynamic_form.naive.tls_settings.allow_insecure")}),'
+        . 'Q.jsx("div",{className:"py-2 text-center",children:Q.jsx(Yy,{children:Q.jsx(oZt,{checked:e.value,onCheckedChange:e.onChange})})})]})})',
+        '');
+
     // Hysteria2 gecko obfs and the Snell node type; the form lives in
     // usage-components.js. Function declarations there are hoisted, so the
     // protocol registry can call them while the bundle is still evaluating.
@@ -199,6 +221,7 @@ try {
         . "  resources.server.columns.todayTraffic = additions.todayTraffic;\n"
         . "  resources.server.columns.nodeVersion = additions.nodeVersion;\n"
         . "  resources.server.dynamic_form.hysteria.obfs.type.gecko = additions.nodeForm.gecko;\n"
+        . "  Object.assign(resources.server.dynamic_form.naive.tls, additions.nodeForm.naiveTLS);\n"
         . "  resources.server.dynamic_form.snell = additions.nodeForm.snell;\n}\n";
     $components = file_get_contents($root . '/resources/js/admin/usage-components.js');
     $output = $localeSetup . $bundle . "\n" . $components;

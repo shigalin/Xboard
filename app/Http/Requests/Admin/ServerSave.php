@@ -87,7 +87,7 @@ class ServerSave extends FormRequest
             'tls' => 'nullable|integer',
         ],
         'naive' => [
-            'tls' => 'required|integer',
+            'tls' => 'required|integer|in:0,1',
         ],
         'http' => [
             'tls' => 'required|integer',

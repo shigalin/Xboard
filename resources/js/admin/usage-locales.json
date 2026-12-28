@@ -74,6 +74,11 @@
     },
     "nodeForm": {
       "gecko": "Gecko",
+      "naiveTLS": {
+        "label": "TLS 终止位置",
+        "enabled": "Naive 节点（需证书）",
+        "disabled": "本机前置代理（须覆盖 X-Forwarded-For）"
+      },
       "snell": {
         "version": {
           "label": "协议版本"
@@ -212,6 +217,11 @@
     },
     "nodeForm": {
       "gecko": "Gecko",
+      "naiveTLS": {
+        "label": "TLS termination",
+        "enabled": "Naive node (certificate required)",
+        "disabled": "Local proxy (must overwrite X-Forwarded-For)"
+      },
       "snell": {
         "version": {
           "label": "Protocol version"
@@ -350,6 +360,11 @@
     },
     "nodeForm": {
       "gecko": "Gecko",
+      "naiveTLS": {
+        "label": "Где завершается TLS",
+        "enabled": "На узле Naive (нужен сертификат)",
+        "disabled": "Локальный прокси (замените X-Forwarded-For)"
+      },
       "snell": {
         "version": {
           "label": "Версия протокола"

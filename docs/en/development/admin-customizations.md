@@ -401,6 +401,14 @@ or the localized permanent label for an unlimited expiry. The existing email
 clipboard helper and success/failure notifications are reused. Labels are
 provided in Chinese, English and Russian.
 
+## Naive nodes
+
+The admin customization defaults new Naive forms to TLS on the node. Saved
+values of zero stay zero and select a local TCP backend. Both modes use the
+public certificate name for subscriptions. Only the node TLS mode shows
+ECH settings. Certificate verification remains enabled in client exports.
+See the [subscription parameters](../../../README.md#naiveproxy).
+
 ## Local verification
 
 SQLite configuration preserves `DB_DATABASE=:memory:` as SQLite's special
