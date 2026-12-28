@@ -56,6 +56,40 @@ client's SNI. Subscriptions use the first domain by default. Upgrade both the
 panel and xboard-node before enabling this; sing-box nodes do not support the
 comma-separated field.
 
+### NaiveProxy
+
+Upgrade xboard-node before using Naive. Panel-managed Naive nodes select
+sing-box. New nodes terminate TLS by default and need a trusted certificate
+configured on the node or through the panel. Existing TLS settings stay in
+place. If a local proxy terminates TLS, forward CONNECT requests and their
+authentication and padding headers to the node's TCP port on `127.0.0.1`.
+The frontend must **replace** any incoming `X-Forwarded-For` with one
+verified client IP. Do not append to a client-supplied list. A missing,
+invalid or ambiguous IP causes the node to reject the request. A TCP-only
+forwarder that cannot set HTTP headers is not sufficient.
+Set the public address and port separately from the backend port. When
+connecting by IP, enter the certificate domain in the SNI field.
+
+Use these parameters on the customer's subscription URL. Downloaded
+configurations contain credentials and must be kept private.
+
+- `flag=naive` exports the first matching node as a NaiveProxy JSON config
+  with a local SOCKS listener on `127.0.0.1:1080`. Use `filter` to select a
+  node by name or tag. The public connection uses HTTPS in both TLS modes.
+- `flag=sing-box-naive` explicitly selects a sing-box build with the Naive
+  outbound (1.13.0 or later). A reported older core takes precedence. The
+  regular sing-box subscription only includes Naive automatically when the
+  client reports a compatible core and either SFM, SFI or
+  `with_naive_outbound` in its User-Agent. If a subscription includes Naive
+  but no compatible nodes remain, the default template returns HTTP 422
+  instead of an unusable empty selection.
+- Mihomo subscriptions include Naive when the core reports version 1.19.36
+  or later. If filtering leaves no usable nodes in the default template,
+  the panel returns HTTP 422. Generic subscriptions keep their existing format.
+
+If a Naive name conflicts with another entry, the subscription appends
+` · Naive` and a number if needed. Stored names do not change.
+
 ### Deployment Guides
 
 PHP **8.2.35 or later** is required. Use the latest security patch for your PHP release series. Docker deployments must meet this requirement inside the container.

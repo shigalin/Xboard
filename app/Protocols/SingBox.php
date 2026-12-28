@@ -10,7 +10,7 @@ use Log;
 
 class SingBox extends AbstractProtocol
 {
-    public $flags = ['sing-box', 'hiddify', 'sfm'];
+    public $flags = ['sing-box', 'sing-box-naive', 'hiddify', 'sfm'];
     public $allowedProtocols = [
         Server::TYPE_SHADOWSOCKS,
         Server::TYPE_TROJAN,
@@ -21,9 +21,11 @@ class SingBox extends AbstractProtocol
         Server::TYPE_ANYTLS,
         Server::TYPE_SOCKS,
         Server::TYPE_HTTP,
+        Server::TYPE_NAIVE,
         Server::TYPE_SNELL,
     ];
     private $config;
+    private bool $naiveRequested;
     const CUSTOM_TEMPLATE_FILE = 'resources/rules/custom.sing-box.json';
     const DEFAULT_TEMPLATE_FILE = 'resources/rules/default.sing-box.json';
     private const MIN_SNELL_CORE_VERSION = '1.14.4';
@@ -43,25 +45,16 @@ class SingBox extends AbstractProtocol
                 ],
                 'protocol_settings.tls_settings.ech.enabled' => [
                     1 => '1.5.0'
-                ],
-                'protocol_settings.network' => [
-                    'xhttp' => '9999.0.0'
                 ]
             ],
             'vmess' => [
                 'protocol_settings.tls_settings.ech.enabled' => [
                     1 => '1.5.0'
-                ],
-                'protocol_settings.network' => [
-                    'xhttp' => '9999.0.0'
                 ]
             ],
             'trojan' => [
                 'protocol_settings.tls_settings.ech.enabled' => [
                     1 => '1.5.0'
-                ],
-                'protocol_settings.network' => [
-                    'xhttp' => '9999.0.0'
                 ]
             ],
             'hysteria' => [
@@ -99,11 +92,6 @@ class SingBox extends AbstractProtocol
                     1 => '1.5.0'
                 ]
             ],
-            'naive' => [
-                'protocol_settings.tls_settings.ech.enabled' => [
-                    1 => '1.5.0'
-                ]
-            ],
             'http' => [
                 'protocol_settings.tls_settings.ech.enabled' => [
                     1 => '1.5.0'
@@ -112,11 +100,43 @@ class SingBox extends AbstractProtocol
         ]
     ];
 
+    public function __construct($user, $servers, $clientName = null, $clientVersion = null, $userAgent = null)
+    {
+        // The opt-in changes one capability, not the client used for protocol filtering.
+        $this->naiveRequested = $clientName === 'sing-box-naive';
+        if ($this->naiveRequested) {
+            $clientName = 'sing-box';
+            $clientVersion ??= '1.13.0';
+        }
+        parent::__construct($user, $servers, $clientName, $clientVersion, $userAgent);
+    }
+
+    protected function filterByAllowedProtocols(): void
+    {
+        parent::filterByAllowedProtocols();
+        // XHTTP has no sing-box transport, even if the client reports no version.
+        $this->servers = collect($this->servers)->reject(function ($server) {
+            $network = data_get($server, 'protocol_settings.network');
+            return in_array($server['type'], [Server::TYPE_VMESS, Server::TYPE_VLESS, Server::TYPE_TROJAN], true)
+                && is_string($network) && in_array(strtolower(trim($network)), ['xhttp', 'splithttp'], true);
+        })->values()->all();
+    }
+
     public function handle()
     {
         $appName = admin_setting('app_name', 'XBoard');
         $this->config = $this->loadConfig();
+        $templateCount = count($this->config['outbounds']);
         $this->buildOutbounds();
+        // When every Naive node was filtered out, an empty default urltest
+        // would make the client reject the downloaded profile.
+        if (count($this->config['outbounds']) === $templateCount
+            && in_array(Server::TYPE_NAIVE, array_column($this->servers, 'type'), true)
+            && collect($this->config['outbounds'])->contains(
+                fn($outbound) => ($outbound['type'] ?? null) === 'urltest' && empty($outbound['outbounds'])
+            )) {
+            return response()->json(['error' => 'No compatible nodes for this sing-box client'], 422);
+        }
         $this->buildRule();
         $this->adaptConfigForVersion();
         $user = $this->user;
@@ -149,7 +169,15 @@ class SingBox extends AbstractProtocol
         $proxies = [];
         $shadowTlsOutbounds = [];
         $supportsSnell = $this->supportsCore(self::MIN_SNELL_CORE_VERSION);
-        $usedTags = array_fill_keys(array_merge(array_column($outbounds, 'tag'), array_column($this->servers, 'name')), true);
+        $supportsNaive = $this->supportsNaive();
+        $templateTags = array_merge(array_column($outbounds, 'tag'), array_column($this->config['endpoints'] ?? [], 'tag'));
+        // Allocate existing detours first, even if the client also supports Naive.
+        $usedTags = array_fill_keys($templateTags, true);
+        foreach ($this->servers as $server) {
+            if ($server['type'] !== Server::TYPE_NAIVE) {
+                $usedTags[$server['name']] = true;
+            }
+        }
         foreach ($this->servers as $item) {
             $protocol_settings = $item['protocol_settings'];
             if ($item['type'] === Server::TYPE_SHADOWSOCKS) {
@@ -191,6 +219,21 @@ class SingBox extends AbstractProtocol
                 $httpConfig = $this->buildHttp($this->user['uuid'], $item);
                 $proxies[] = $httpConfig;
             }
+            if ($item['type'] === Server::TYPE_NAIVE && $supportsNaive && ($endpoint = Naive::endpoint($this->user, $item))) {
+                $tls = ['enabled' => true];
+                if ($endpoint['server_name']) {
+                    $tls['server_name'] = $endpoint['server_name'];
+                }
+                if (data_get($protocol_settings, 'tls')) {
+                    $this->appendEch($tls, data_get($protocol_settings, 'tls_settings.ech'));
+                }
+                $proxies[] = [
+                    'type' => 'naive', 'tag' => $item['name'],
+                    'server' => $endpoint['host'], 'server_port' => $endpoint['port'],
+                    'username' => $endpoint['username'], 'password' => $endpoint['password'],
+                    'tls' => $tls,
+                ];
+            }
             // An older core rejects the whole profile on an unknown outbound type.
             if ($item['type'] === Server::TYPE_SNELL && $supportsSnell) {
                 $proxy = $this->buildSnell($this->user['uuid'], $item);
@@ -207,6 +250,7 @@ class SingBox extends AbstractProtocol
                 $proxies[] = $proxy;
             }
         }
+        Naive::disambiguate($proxies, 'tag', array_merge($templateTags, array_column($shadowTlsOutbounds, 'tag')));
         foreach ($outbounds as &$outbound) {
             if (!in_array($outbound['type'], ['urltest', 'selector'])) {
                 continue;
@@ -397,6 +441,21 @@ class SingBox extends AbstractProtocol
         }
 
         return '1.13.0';
+    }
+
+    private function supportsNaive(): bool
+    {
+        // The same core version can be built without the Naive outbound.
+        // Apple libbox includes it. Android also ships a legacy build without it.
+        if (!$this->naiveRequested) {
+            $ua = (string) $this->userAgent;
+            if (!preg_match('~\b(?:SFM/|SFI/|with_naive_outbound\b)~i', $ua)
+                || !preg_match('~\bsing-box[\s/]+v?\d+\.\d+\.\d+~i', $ua)) {
+                return false;
+            }
+        }
+
+        return $this->supportsCore('1.13.0');
     }
 
     /**

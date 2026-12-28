@@ -156,7 +156,7 @@ class ClientController extends Controller
         if (preg_match('/([a-z0-9\-_]+)[\/\s]+v?(\d+(?:\.\d+){0,2})(-[a-z0-9]+(?:[.-][a-z0-9]+)*)?/', $flag, $matches)) {
             $potentialName = strtolower($matches[1]);
             $clientVersion = $matches[2];
-            if ($potentialName === 'sing-box') {
+            if (in_array($potentialName, ['sing-box', 'sing-box-naive'], true)) {
                 $clientVersion .= $matches[3] ?? '';
             }
 

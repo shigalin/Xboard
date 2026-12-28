@@ -24,6 +24,7 @@ class ClashMeta extends AbstractProtocol
         Server::TYPE_ANYTLS,
         Server::TYPE_SOCKS,
         Server::TYPE_HTTP,
+        Server::TYPE_NAIVE,
         Server::TYPE_MIERU,
         Server::TYPE_SNELL,
     ];
@@ -152,48 +153,54 @@ class ClashMeta extends AbstractProtocol
 
         $config = Yaml::parse($template);
         $proxy = [];
-        $proxies = [];
 
         foreach ($servers as $item) {
             if ($item['type'] === Server::TYPE_SHADOWSOCKS) {
                 array_push($proxy, self::buildShadowsocks($item['password'], $item));
-                array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_VMESS) {
                 array_push($proxy, self::buildVmess($item['password'], $item));
-                array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_TROJAN) {
                 array_push($proxy, self::buildTrojan($item['password'], $item));
-                array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_VLESS) {
                 array_push($proxy, self::buildVless($item['password'], $item));
-                array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_HYSTERIA) {
                 array_push($proxy, self::buildHysteria($item['password'], $item, $user));
-                array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_TUIC) {
                 array_push($proxy, self::buildTuic($item['password'], $item));
-                array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_ANYTLS) {
                 array_push($proxy, self::buildAnyTLS($item['password'], $item));
-                array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_SOCKS) {
                 array_push($proxy, self::buildSocks5($item['password'], $item));
-                array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_HTTP) {
                 array_push($proxy, self::buildHttp($item['password'], $item));
-                array_push($proxies, $item['name']);
+            }
+            if ($item['type'] === Server::TYPE_NAIVE
+                && preg_match('#(?:clash\.meta|mihomo)/v?(\d+\.\d+\.\d+)(?=$|[\s;)])#i', (string) $this->userAgent, $version)
+                && version_compare($version[1], '1.19.36', '>=')
+                && ($endpoint = Naive::endpoint($user, $item))) {
+                $naive = [
+                    'type' => 'naive', 'name' => $item['name'], 'protocol' => 'https',
+                    'server' => $endpoint['host'], 'port' => $endpoint['port'],
+                    'username' => $endpoint['username'], 'password' => $endpoint['password'],
+                ];
+                if ($endpoint['server_name']) {
+                    $naive['sni'] = $endpoint['server_name'];
+                }
+                if (data_get($item, 'protocol_settings.tls')) {
+                    self::appendEch($naive, data_get($item, 'protocol_settings.tls_settings.ech'));
+                }
+                $proxy[] = $naive;
             }
             if ($item['type'] === Server::TYPE_MIERU) {
                 array_push($proxy, self::buildMieru($item['password'], $item));
-                array_push($proxies, $item['name']);
             }
             // Only list plain Snell modes supported by the reported core.
             if ($item['type'] === Server::TYPE_SNELL
@@ -201,11 +208,22 @@ class ClashMeta extends AbstractProtocol
                     || in_array(data_get($item, 'protocol_settings.psk_mode'), ['user', 'shared_userkey'], true))
                 && $this->supportsSnellShadowTls($item)) {
                 array_push($proxy, self::buildSnell($user['uuid'], $item));
-                array_push($proxies, $item['name']);
             }
         }
 
-        $config['proxies'] = array_merge($config['proxies'] ? $config['proxies'] : [], $proxy);
+        if (!$proxy && empty($config['proxies']) && empty($config['proxy-providers'])
+            && in_array(Server::TYPE_NAIVE, array_column($servers, 'type'), true)) {
+            return response()->json(['error' => 'No compatible nodes for this Mihomo client'], 422);
+        }
+
+        $reserved = array_merge(
+            ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL'],
+            array_column($config['proxies'] ?? [], 'name'),
+            array_column($config['proxy-groups'] ?? [], 'name')
+        );
+        Naive::disambiguate($proxy, 'name', str_replace('$app_name', $appName, $reserved), $appName);
+        $proxies = array_column($proxy, 'name');
+        $config['proxies'] = array_merge($config['proxies'] ?? [], $proxy);
         foreach ($config['proxy-groups'] as $k => $v) {
             if (!is_array($config['proxy-groups'][$k]['proxies']))
                 $config['proxy-groups'][$k]['proxies'] = [];
